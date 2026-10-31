@@ -1,13 +1,16 @@
 import os
+import logging
 from pathlib import Path
 from urllib.parse import urlparse
 from dotenv import load_dotenv
 from config.origins import ALLOWED_ORIGINS, is_allowed_origin
 
+logger = logging.getLogger(__name__)
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# Load environment variables from single standard .env file
-load_dotenv(BASE_DIR / ".env", override=True)
+# Load environment variables from single standard .env file (system envs take precedence)
+load_dotenv(BASE_DIR / ".env", override=False)
 
 SECRET_KEY = os.getenv("SECRET_KEY", "django-insecure-mababa-cloth-store-secret-key-prod-safe")
 DEBUG = os.getenv("DEBUG", "True").lower() in ("true", "1")
@@ -78,7 +81,7 @@ if DB_MODE == "production":
             },
         }
     }
-    print(f"[DATABASE] Mode: PRODUCTION (Supabase PostgreSQL -> host: {parsed.hostname}, db: {parsed.path.lstrip('/')})")
+    logger.info("Database mode: PRODUCTION (Supabase PostgreSQL -> host: %s, db: %s)", parsed.hostname, parsed.path.lstrip('/'))
 else:
     # LOCAL MODE: Dedicated SQLite database (100% separate & isolated from Supabase)
     SQLITE_PATH = BASE_DIR / "db.sqlite3"
@@ -88,7 +91,7 @@ else:
             "NAME": SQLITE_PATH,
         }
     }
-    print(f"[DATABASE] Mode: LOCAL (SQLite -> {SQLITE_PATH.name}) [100% Isolated from Supabase]")
+    logger.info("Database mode: LOCAL (SQLite -> %s) [100%% Isolated from Supabase]", SQLITE_PATH.name)
 
 SILENCED_SYSTEM_CHECKS = ['fields.W342']
 
@@ -197,7 +200,7 @@ if REDIS_URL and (REDIS_URL.startswith("redis://") or REDIS_URL.startswith("redi
             "TIMEOUT": 300,
         }
     }
-    print(f"[CACHE] Mode: REDIS (django.core.cache.backends.redis.RedisCache)")
+    logger.info("Cache mode: REDIS (django.core.cache.backends.redis.RedisCache)")
 else:
     CACHES = {
         "default": {
@@ -205,7 +208,7 @@ else:
             "LOCATION": "mababa_cache",
         }
     }
-    print("[CACHE] Mode: LOCAL (LocMemCache fallback)")
+    logger.info("Cache mode: LOCAL (LocMemCache fallback)")
 
 RATELIMIT_USE_CACHE = "default"
 
