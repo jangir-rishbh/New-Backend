@@ -1,0 +1,382 @@
+import time
+import random
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from rest_framework import status
+from rest_framework.permissions import AllowAny
+from middlewares.authenticate import IsAuthenticatedCustom
+from db.models import Order, OrderItem, Address, ProductVariant, ProductInventory, Profile
+from routes.orders.order_helpers import (
+    normalize_payment_status,
+    normalize_order_status,
+    build_timeline_entry,
+)
+from routes.addresses.views import format_address
+
+class OrderCreateView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        body = request.data or {}
+        user_id = body.get("userId")
+        
+        if request.user:
+            effective_uid = request.user.id if not getattr(request.user, "is_admin_flag", False) else (user_id or request.user.id)
+        elif user_id:
+            try:
+                user_match = Profile.objects.filter(id=int(user_id)).first()
+                if user_match:
+                    effective_uid = user_match.id
+                else:
+                    return Response({
+                        "success": False,
+                        "code": "USER_NOT_FOUND",
+                        "message": "User not found."
+                    }, status=status.HTTP_404_NOT_FOUND)
+            except (ValueError, TypeError):
+                return Response({
+                    "success": False,
+                    "code": "INVALID_USER_ID",
+                    "message": "Invalid userId."
+                }, status=status.HTTP_400_BAD_REQUEST)
+        else:
+            return Response({
+                "success": False,
+                "code": "TOKEN_MISSING",
+                "message": "Authentication required: Please provide a valid Bearer token."
+            }, status=status.HTTP_401_UNAUTHORIZED)
+
+        address_id = body.get("addressId")
+        address_obj = body.get("address")
+        items = body.get("products") or body.get("items") or []
+        payment_method = body.get("paymentMethod")
+        total_amount = body.get("totalAmount")
+
+        if not items or not payment_method or not total_amount:
+            return Response({
+                "success": False,
+                "message": "items, paymentMethod, and valid totalAmount are required"
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        # Resolve address
+        addr_exists = Address.objects.filter(id=address_id).exists() if address_id else False
+        if (not address_id or not addr_exists) and address_obj:
+            house_no = address_obj.get("houseNo") or address_obj.get("addressLine") or address_obj.get("address_line1") or ""
+            road_area = address_obj.get("roadArea") or address_obj.get("locality") or address_obj.get("address_line2") or ""
+            created_addr = Address.objects.create(
+                user_id=effective_uid,
+                full_name=address_obj.get("fullName", "") or address_obj.get("name", ""),
+                phone=address_obj.get("phone", ""),
+                alt_phone=address_obj.get("altPhone"),
+                house_no=house_no,
+                road_area=road_area,
+                address_line1=", ".join(filter(None, [house_no, road_area])) or house_no or "Default Address",
+                landmark=address_obj.get("landmark"),
+                address_type="office" if address_obj.get("addressType") in ("office", "work") else "home",
+                city=address_obj.get("city", ""),
+                state=address_obj.get("state", ""),
+                pincode=address_obj.get("pincode", ""),
+                country=address_obj.get("country", "India"),
+                is_default=bool(address_obj.get("isDefault", False))
+            )
+            address_id = created_addr.id
+
+        if not address_id:
+            return Response({"success": False, "message": "Valid address is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        norm_pm = str(payment_method).upper()
+        norm_ps = "Paid" if norm_pm == "RAZORPAY" else "Pending"
+        norm_os = "Placed" if norm_pm == "RAZORPAY" else "Pending"
+
+        order_id = str(int(time.time() * 1000)) + str(random.randint(100, 999))
+
+        timeline = [
+            build_timeline_entry("Placed", f"Order placed via {payment_method}", actor="customer")
+        ]
+
+        order = Order.objects.create(
+            id=order_id,
+            user_id=effective_uid,
+            address_id=address_id,
+            payment_method=payment_method,
+            payment_status=norm_ps,
+            order_status=norm_os,
+            total_amount=total_amount,
+            razorpay_order_id=body.get("razorpayOrderId"),
+            razorpay_payment_id=body.get("razorpayPaymentId"),
+            timeline=timeline,
+            notes=[],
+            shipment={},
+            refunds=[]
+        )
+
+        for it in items:
+            raw_var_id = it.get("variantId") or it.get("variant_id") or it.get("id")
+            qty = int(it.get("quantity", 1))
+            price = float(it.get("price") or it.get("priceAtPurchase") or it.get("sellingPrice") or 0)
+
+            if raw_var_id:
+                try:
+                    var_id = int(raw_var_id)
+                    OrderItem.objects.create(
+                        order=order,
+                        variant_id=var_id,
+                        quantity=qty,
+                        price_at_purchase=price
+                    )
+                    variant_row = ProductVariant.objects.filter(id=var_id).first()
+                    if variant_row:
+                        curr_stock = variant_row.stock or 0
+                        variant_row.stock = max(0, curr_stock - qty)
+                        variant_row.save(update_fields=["stock"])
+                except Exception as var_err:
+                    print(f"Error processing order item variant {raw_var_id}:", var_err)
+
+        formatted_order = {
+            "id": str(order.id),
+            "order_id": str(order.id),
+            "orderNumber": f"#{order.id}",
+            "userId": order.user_id,
+            "user_id": order.user_id,
+            "addressId": order.address_id,
+            "address_id": order.address_id,
+            "total_amount": float(order.total_amount),
+            "totalAmount": float(order.total_amount),
+            "payment_method": order.payment_method,
+            "paymentMethod": order.payment_method,
+            "payment_status": order.payment_status,
+            "paymentStatus": order.payment_status,
+            "order_status": order.order_status,
+            "orderStatus": order.order_status,
+            "createdAt": order.created_at.isoformat() if hasattr(order.created_at, "isoformat") else str(order.created_at),
+            "created_at": order.created_at.isoformat() if hasattr(order.created_at, "isoformat") else str(order.created_at),
+        }
+
+        return Response({
+            "success": True,
+            "message": "Order created successfully",
+            "data": formatted_order
+        }, status=status.HTTP_201_CREATED)
+
+def models_f_deduct(field_name, amount):
+    from django.db.models import F
+    return F(field_name) - amount
+
+class MyOrdersListView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        from db.models import VariantImage, VariantSize, VariantValuePivot
+        query_uid = request.query_params.get("userId")
+        if request.user:
+            user_id = request.user.id
+            if query_uid and str(query_uid) != str(request.user.id) and not getattr(request.user, "is_admin_flag", False):
+                return Response({"success": False, "message": "Forbidden: Cannot access another user's orders."}, status=status.HTTP_403_FORBIDDEN)
+        elif query_uid:
+            try:
+                user_id = int(query_uid)
+            except (ValueError, TypeError):
+                return Response({"success": False, "message": "Invalid userId."}, status=status.HTTP_400_BAD_REQUEST)
+        else:
+            return Response({
+                "success": False,
+                "code": "TOKEN_MISSING",
+                "message": "Authentication required: Please provide a valid Bearer token or userId."
+            }, status=status.HTTP_401_UNAUTHORIZED)
+        orders = Order.objects.filter(user_id=user_id).order_by("-created_at")
+
+        data = []
+        for o in orders:
+            items = OrderItem.objects.filter(order=o).select_related("variant__product")
+            formatted_items = []
+            for it in items:
+                v = it.variant
+                prod = v.product if v else None
+                img_url = ""
+                if v:
+                    img = VariantImage.objects.filter(variant_id=v.id).order_by("sort_order").first()
+                    if img:
+                        img_url = img.image_url
+                selected_size = "Standard"
+                if v:
+                    sz = VariantSize.objects.filter(variant_id=v.id).first()
+                    if sz:
+                        selected_size = sz.size_name
+                selected_color = "Default"
+                if v:
+                    piv = VariantValuePivot.objects.filter(variant_id=v.id).select_related("variable_value").first()
+                    if piv and piv.variable_value:
+                        selected_color = piv.variable_value.label
+
+                title = prod.name if prod else "Product"
+                qty = int(it.quantity or 1)
+                price = float(it.price_at_purchase or 0.0)
+
+                formatted_items.append({
+                    "id": it.id,
+                    "variantId": it.variant_id,
+                    "productId": prod.id if prod else 0,
+                    "title": title,
+                    "name": title,
+                    "image": img_url,
+                    "quantity": qty,
+                    "price": price,
+                    "priceAtPurchase": price,
+                    "subtotal": price * qty,
+                    "selectedSize": selected_size,
+                    "selectedColor": selected_color,
+                    "productName": title,
+                })
+
+            addr_data = format_address(o.address)
+            data.append({
+                "id": o.id,
+                "orderNumber": f"#{o.id}",
+                "userId": o.user_id,
+                "totalAmount": float(o.total_amount),
+                "paymentMethod": o.payment_method,
+                "paymentStatus": o.payment_status,
+                "orderStatus": o.order_status,
+                "timeline": o.timeline,
+                "shipment": o.shipment,
+                "address": addr_data,
+                "shippingAddress": addr_data,
+                "createdAt": o.created_at.isoformat() if hasattr(o.created_at, "isoformat") else str(o.created_at),
+                "items": formatted_items,
+                "products": formatted_items,
+            })
+
+        return Response({"success": True, "data": data}, status=status.HTTP_200_OK)
+
+class OrderDetailView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, order_id):
+        from db.models import VariantImage, VariantSize, VariantValuePivot
+        order = Order.objects.filter(id=order_id).select_related("address").first()
+        if not order:
+            return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        req_uid = str(request.user.id) if request.user else str(request.query_params.get("userId", ""))
+        is_admin = getattr(request.user, "is_admin_flag", False) if request.user else False
+        if not is_admin and req_uid and str(order.user_id) != req_uid:
+            return Response({"success": False, "message": "Forbidden: Cannot access another user's order."}, status=status.HTTP_403_FORBIDDEN)
+
+        items = OrderItem.objects.filter(order=order).select_related("variant__product")
+        formatted_items = []
+        for it in items:
+            v = it.variant
+            prod = v.product if v else None
+            img_url = ""
+            if v:
+                img = VariantImage.objects.filter(variant_id=v.id).order_by("sort_order").first()
+                if img:
+                    img_url = img.image_url
+            selected_size = "Standard"
+            if v:
+                sz = VariantSize.objects.filter(variant_id=v.id).first()
+                if sz:
+                    selected_size = sz.size_name
+            selected_color = "Default"
+            if v:
+                piv = VariantValuePivot.objects.filter(variant_id=v.id).select_related("variable_value").first()
+                if piv and piv.variable_value:
+                    selected_color = piv.variable_value.label
+
+            title = prod.name if prod else "Product"
+            qty = int(it.quantity or 1)
+            price = float(it.price_at_purchase or 0.0)
+
+            formatted_items.append({
+                "id": it.id,
+                "variantId": it.variant_id,
+                "productId": prod.id if prod else 0,
+                "title": title,
+                "name": title,
+                "image": img_url,
+                "quantity": qty,
+                "price": price,
+                "priceAtPurchase": price,
+                "subtotal": price * qty,
+                "lineTotal": price * qty,
+                "selectedSize": selected_size,
+                "selectedColor": selected_color,
+                "productName": title,
+            })
+
+        addr_data = format_address(order.address)
+        data = {
+            "id": order.id,
+            "orderNumber": f"#{order.id}",
+            "userId": order.user_id,
+            "totalAmount": float(order.total_amount),
+            "paymentMethod": order.payment_method,
+            "paymentStatus": order.payment_status,
+            "orderStatus": order.order_status,
+            "timeline": order.timeline,
+            "shipment": order.shipment,
+            "address": addr_data,
+            "shippingAddress": addr_data,
+            "createdAt": order.created_at.isoformat() if hasattr(order.created_at, "isoformat") else str(order.created_at),
+            "items": formatted_items,
+            "products": formatted_items,
+        }
+        return Response({"success": True, "data": data}, status=status.HTTP_200_OK)
+
+class OrderCancelView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request, order_id):
+        order = Order.objects.filter(id=order_id).first()
+        if not order:
+            return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        req_uid = str(request.user.id) if request.user else str((request.data or {}).get("userId", ""))
+        is_admin = getattr(request.user, "is_admin_flag", False) if request.user else False
+        if not is_admin and req_uid and str(order.user_id) != req_uid:
+            return Response({"success": False, "message": "Forbidden: Cannot cancel another user's order."}, status=status.HTTP_403_FORBIDDEN)
+        if not request.user and not req_uid:
+            return Response({"success": False, "code": "TOKEN_MISSING", "message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        if order.order_status in ("Shipped", "Out for Delivery", "Delivered", "Cancelled", "Refunded"):
+            return Response({"success": False, "message": f"Order cannot be cancelled in status: {order.order_status}"}, status=status.HTTP_400_BAD_REQUEST)
+
+        order.order_status = "Cancelled"
+        timeline = list(order.timeline or [])
+        timeline.append(build_timeline_entry("Cancelled", "Order cancelled by customer", actor="customer"))
+        order.timeline = timeline
+        order.save()
+
+        # Restore inventory
+        items = OrderItem.objects.filter(order=order)
+        from django.db.models import F
+        for it in items:
+            ProductVariant.objects.filter(id=it.variant_id).update(stock=F("stock") + it.quantity)
+
+        return Response({"success": True, "message": "Order cancelled successfully.", "data": {"id": order.id, "status": "Cancelled"}}, status=status.HTTP_200_OK)
+
+class OrderReturnView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request, order_id):
+        order = Order.objects.filter(id=order_id).first()
+        if not order:
+            return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        req_uid = str(request.user.id) if request.user else str((request.data or {}).get("userId", ""))
+        is_admin = getattr(request.user, "is_admin_flag", False) if request.user else False
+        if not is_admin and req_uid and str(order.user_id) != req_uid:
+            return Response({"success": False, "message": "Forbidden: Cannot return another user's order."}, status=status.HTTP_403_FORBIDDEN)
+        if not request.user and not req_uid:
+            return Response({"success": False, "code": "TOKEN_MISSING", "message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        if order.order_status != "Delivered":
+            return Response({"success": False, "message": "Only delivered orders can be returned."}, status=status.HTTP_400_BAD_REQUEST)
+
+        timeline = list(order.timeline or [])
+        timeline.append(build_timeline_entry("Return Requested", "Customer requested return", actor="customer"))
+        order.timeline = timeline
+        order.save()
+
+        return Response({"success": True, "message": "Return request submitted successfully.", "data": {"id": order.id}}, status=status.HTTP_200_OK)
+

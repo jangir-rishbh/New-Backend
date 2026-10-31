@@ -1,0 +1,277 @@
+import os
+import json
+import time
+import math
+import random
+import string
+from datetime import datetime, timezone
+from config.redis_client import redis_client
+
+DEFAULT_TTLS = {
+    "productDetails": 60,
+    "productListings": 60,
+    "categories": 300,
+    "homepage": 120,
+}
+
+TTL_LIMITS = {
+    "min": 5,
+    "max": 604800,
+}
+
+MAX_ACTIVITY_EVENTS = 500
+
+ENV_PREFIX = os.getenv("DB_MODE", "local").strip().lower()
+
+class KEYS:
+    @staticmethod
+    def productDetail(product_id): return f"{ENV_PREFIX}:storefront:product:{product_id}"
+    catalogVersion = f"{ENV_PREFIX}:storefront:catalog:version"
+    @staticmethod
+    def listing(version, query_hash): return f"{ENV_PREFIX}:storefront:listing:v{version}:{query_hash}"
+    @staticmethod
+    def category(version, category_id): return f"{ENV_PREFIX}:storefront:category:v{version}:{category_id}"
+    settings = f"{ENV_PREFIX}:storefront:settings:ttl"
+    metrics = f"{ENV_PREFIX}:storefront:metrics"
+    lastInvalidated = f"{ENV_PREFIX}:storefront:last_invalidated_at"
+    activityList = f"{ENV_PREFIX}:storefront:activity:events"
+
+def safe_parse(val):
+    if val is None:
+        return None
+    if isinstance(val, (dict, list)):
+        return val
+    try:
+        return json.loads(val)
+    except Exception:
+        return val
+
+def record_metric(metric_type: str):
+    try:
+        redis_client.hincrby(KEYS.metrics, metric_type, 1)
+    except Exception as err:
+        print(f"[Cache Metric Error] Failed to record {metric_type}: {err}")
+
+def record_cache_activity(event_type, product_id=None, product_name=None, endpoint="", response_time_ms=0, status="cached", details=None):
+    try:
+        rand_str = ''.join(random.choices(string.ascii_lowercase + string.digits, k=5))
+        event = {
+            "id": f"evt_{int(time.time() * 1000)}_{rand_str}",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "eventType": str(event_type).upper(),
+            "productId": int(product_id) if product_id else None,
+            "productName": str(product_name)[:100] if product_name else None,
+            "endpoint": str(endpoint)[:100],
+            "responseTimeMs": round(float(response_time_ms or 0), 2),
+            "status": str(status or "cached"),
+            "details": str(details)[:120] if details else None,
+        }
+        redis_client.lpush(KEYS.activityList, json.dumps(event))
+        redis_client.ltrim(KEYS.activityList, 0, MAX_ACTIVITY_EVENTS - 1)
+    except Exception as err:
+        print(f"[Cache Activity Log Warning]: {err}")
+
+def get_cache_activity(limit=20, page=1, event_type=None, search=None):
+    try:
+        raw_events = redis_client.lrange(KEYS.activityList, 0, MAX_ACTIVITY_EVENTS - 1) or []
+        events = [safe_parse(e) for e in raw_events if e]
+
+        filtered = []
+        for e in events:
+            if not isinstance(e, dict): continue
+            if event_type and e.get("eventType") != str(event_type).upper():
+                continue
+            if search:
+                s_lower = str(search).lower()
+                p_name = (e.get("productName") or "").lower()
+                p_id = str(e.get("productId") or "")
+                details = (e.get("details") or "").lower()
+                endpoint = (e.get("endpoint") or "").lower()
+                if not (s_lower in p_name or s_lower in p_id or s_lower in details or s_lower in endpoint):
+                    continue
+            filtered.append(e)
+
+        total = len(filtered)
+        start = (page - 1) * limit
+        end = start + limit
+        paginated = filtered[start:end]
+
+        return {
+            "events": paginated,
+            "pagination": {
+                "page": page,
+                "limit": limit,
+                "total": total,
+                "totalPages": math.ceil(total / limit) if limit else 1,
+            }
+        }
+    except Exception as err:
+        print(f"[Get Cache Activity Error]: {err}")
+        return {"events": [], "pagination": {"page": page, "limit": limit, "total": 0, "totalPages": 0}}
+
+def get_cache_status():
+    if getattr(redis_client, "is_noop", False):
+        return {
+            "status": "disabled",
+            "message": "Redis is not configured. Cache bypass active.",
+            "latencyMs": 0,
+            "connected": False,
+        }
+    try:
+        t0 = time.time()
+        redis_client.set("storefront:health_check", "ok", ex=10)
+        pong = redis_client.get("storefront:health_check")
+        latency = round((time.time() - t0) * 1000, 2)
+        return {
+            "status": "connected" if pong == "ok" else "degraded",
+            "message": "Redis is operational.",
+            "latencyMs": latency,
+            "connected": True,
+        }
+    except Exception as err:
+        return {
+            "status": "error",
+            "message": str(err),
+            "latencyMs": 0,
+            "connected": False,
+        }
+
+def get_cache_metrics():
+    try:
+        raw = redis_client.hgetall(KEYS.metrics) or {}
+        hits = int(raw.get("hits") or 0)
+        misses = int(raw.get("misses") or 0)
+        errors = int(raw.get("errors") or 0)
+        invalidations = int(raw.get("invalidations") or 0)
+        total = hits + misses
+        hit_rate = round((hits / total) * 100, 2) if total > 0 else 0.0
+
+        last_inv = redis_client.get(KEYS.lastInvalidated)
+        return {
+            "hits": hits,
+            "misses": misses,
+            "errors": errors,
+            "invalidations": invalidations,
+            "hitRate": hit_rate,
+            "lastInvalidatedAt": last_inv or None,
+        }
+    except Exception as err:
+        return {"hits": 0, "misses": 0, "errors": 0, "invalidations": 0, "hitRate": 0.0, "lastInvalidatedAt": None}
+
+def get_cache_settings():
+    try:
+        raw = redis_client.hgetall(KEYS.settings) or {}
+        settings = dict(DEFAULT_TTLS)
+        for k in settings:
+            if k in raw and raw[k]:
+                try:
+                    val = int(raw[k])
+                    if TTL_LIMITS["min"] <= val <= TTL_LIMITS["max"]:
+                        settings[k] = val
+                except ValueError:
+                    pass
+        return settings
+    except Exception:
+        return dict(DEFAULT_TTLS)
+
+def update_cache_settings(new_settings: dict):
+    settings = get_cache_settings()
+    updated = {}
+    for k, v in new_settings.items():
+        if k in DEFAULT_TTLS and v is not None:
+            try:
+                num = int(v)
+                if num < TTL_LIMITS["min"] or num > TTL_LIMITS["max"]:
+                    raise ValueError(f"{k} must be between {TTL_LIMITS['min']} and {TTL_LIMITS['max']} seconds.")
+                settings[k] = num
+                updated[k] = str(num)
+            except (ValueError, TypeError) as err:
+                raise ValueError(str(err))
+
+    if updated:
+        try:
+            for k, val in updated.items():
+                redis_client.hset(KEYS.settings, k, val)
+        except Exception as err:
+            raise RuntimeError(f"Failed to update cache settings in Redis: {err}")
+    return settings
+
+def get_catalog_version():
+    try:
+        version = redis_client.get(KEYS.catalogVersion)
+        if version is None:
+            redis_client.set(KEYS.catalogVersion, "1")
+            return 1
+        return int(version)
+    except Exception:
+        return 1
+
+def get_cache(key: str):
+    if not key or getattr(redis_client, "is_noop", False):
+        return None
+    try:
+        val = redis_client.get(key)
+        if val is None:
+            record_metric("misses")
+            return None
+        record_metric("hits")
+        return safe_parse(val)
+    except Exception as err:
+        record_metric("errors")
+        print(f"[Cache GET Error for {key}]: {err}")
+        return None
+
+def set_cache(key: str, data, ttl: int = 60):
+    if not key or getattr(redis_client, "is_noop", False):
+        return False
+    try:
+        payload = json.dumps(data) if not isinstance(data, str) else data
+        redis_client.set(key, payload, ex=ttl)
+        return True
+    except Exception as err:
+        print(f"[Cache SET Error for {key}]: {err}")
+        return False
+
+def invalidate_catalog_cache():
+    try:
+        try:
+            redis_client.incrby(KEYS.catalogVersion, 1)
+        except Exception:
+            pass
+        now_iso = datetime.now(timezone.utc).isoformat()
+        try:
+            redis_client.set(KEYS.lastInvalidated, now_iso)
+        except Exception:
+            pass
+        record_metric("invalidations")
+        record_cache_activity(
+            event_type="INVALIDATE_CATALOG",
+            endpoint="/api/admin/cache/clear-all",
+            status="success",
+            details="Entire catalog listing cache invalidated (version bumped)."
+        )
+        return {"success": True, "timestamp": now_iso}
+    except Exception as err:
+        return {"success": False, "error": str(err)}
+
+def invalidate_product_cache(product_id: int):
+    try:
+        key = KEYS.productDetail(product_id)
+        redis_client.delete(key)
+        # also bump catalog version to invalidate listings that might contain old pricing/stock
+        try:
+            redis_client.incrby(KEYS.catalogVersion, 1)
+        except Exception:
+            pass
+        record_metric("invalidations")
+        record_cache_activity(
+            event_type="INVALIDATE_PRODUCT",
+            product_id=product_id,
+            endpoint=f"/api/admin/cache/clear-product/{product_id}",
+            status="success",
+            details=f"Product #{product_id} cache key deleted."
+        )
+        return {"success": True, "productId": product_id}
+    except Exception as err:
+        return {"success": False, "error": str(err)}
+

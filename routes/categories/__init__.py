@@ -1,0 +1,2 @@
+# Categories route package
+

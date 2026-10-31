@@ -1,0 +1,239 @@
+import math
+from db.models import (
+    Product, ProductVariant, VariantSize, VariantImage,
+    ProductDescription, ProductInventory, ProductPolicy,
+    ProductShipping, ProductTax, ProductSeo, ProductFilter
+)
+
+def to_api_product(row, variants=None, metadata=None):
+    if not row:
+        return None
+    variant_list = variants if isinstance(variants, list) else []
+
+    row_selling_price = float(row.selling_price) if row.selling_price is not None else None
+    row_mrp = float(row.mrp) if row.mrp is not None else None
+    row_cost_price = float(row.cost_price) if row.cost_price is not None else None
+
+    if variant_list:
+        base_price = min(float(v.get("price") or 0) for v in variant_list)
+    else:
+        base_price = row_selling_price or 0.0
+
+    if metadata and metadata.get("inventory") and metadata["inventory"].get("stock_quantity") is not None:
+        total_stock = int(metadata["inventory"]["stock_quantity"])
+    elif variant_list:
+        total_stock = sum(int(v.get("stock") or 0) for v in variant_list)
+    else:
+        total_stock = 0
+
+    primary_image = None
+    for v in variant_list:
+        imgs = v.get("images") or []
+        if imgs and len(imgs) > 0:
+            primary_image = imgs[0]
+            break
+
+    selling_price = row_selling_price if row_selling_price is not None else base_price
+
+    discount = 0
+    if row_mrp and selling_price and row_mrp > selling_price:
+        discount = round(((row_mrp - selling_price) / row_mrp) * 100)
+
+    desc_meta = metadata.get("description") if metadata else None
+    inv_meta = metadata.get("inventory") if metadata else None
+    pol_meta = metadata.get("policies") if metadata else None
+    ship_meta = metadata.get("shipping") if metadata else None
+    tax_meta = metadata.get("tax") if metadata else None
+    seo_meta = metadata.get("seo") if metadata else None
+    filt_meta = metadata.get("filters") if metadata else None
+
+    formatted_variants = None
+    if variants is not None:
+        formatted_variants = []
+        for v in variant_list:
+            v_mrp = float(v.get("mrp") or 0)
+            v_price = float(v.get("price") or 0)
+            v_disc = round(((v_mrp - v_price) / v_mrp) * 100) if (v_mrp and v_price and v_mrp > v_price) else 0
+            v_copy = dict(v)
+            v_copy["discount"] = v_disc
+            if not isinstance(v_copy.get("attributes"), dict):
+                v_copy["attributes"] = {}
+            formatted_variants.append(v_copy)
+
+    res = {
+        "id": row.id,
+        "name": row.name,
+        "title": row.name,  # provide title alias for storefront compatibility
+        "description": desc_meta.get("full_description") if desc_meta else (getattr(row, "description", "") or ""),
+        "categoryId": row.category_id if hasattr(row, "category_id") else (row.category.id if row.category else None),
+        "price": selling_price,
+        "sellingPrice": selling_price,
+        "mrp": row_mrp,
+        "costPrice": row_cost_price,
+        "pricingMode": row.pricing_mode or "same_price",
+        "discount": discount,
+        "stock": total_stock,
+        "image": primary_image,
+        "rating": float(getattr(row, "rating_cache", 0) or 0),
+        "isNew": bool(row.is_new),
+        "isVariableProduct": bool(row.is_variable),
+        "slug": row.slug,
+        "brand": row.brand,
+        "status": row.status or "active",
+        "videoUrl": row.video_url,
+        "createdAt": row.created_at.isoformat() if hasattr(row.created_at, "isoformat") else str(row.created_at),
+        "shortDescription": desc_meta.get("short_description") if desc_meta else None,
+        "fullDescription": desc_meta.get("full_description") if desc_meta else (getattr(row, "description", "") or ""),
+        "highlights": desc_meta.get("highlights", []) if desc_meta else [],
+        "specifications": desc_meta.get("specifications", []) if desc_meta else [],
+        "washCare": desc_meta.get("wash_care", []) if desc_meta else [],
+        "packageContents": desc_meta.get("package_contents", []) if desc_meta else [],
+        "sku": inv_meta.get("sku") if inv_meta else None,
+    }
+
+    if formatted_variants is not None:
+        res["variants"] = formatted_variants
+
+    if inv_meta: res["inventory"] = inv_meta
+    if desc_meta: res["descriptionDetails"] = desc_meta
+    if pol_meta: res["policies"] = pol_meta
+    if ship_meta: res["shipping"] = ship_meta
+    if tax_meta: res["tax"] = tax_meta
+    if seo_meta: res["seo"] = seo_meta
+    if filt_meta: res["filters"] = filt_meta
+
+    return res
+
+def fetch_variants_by_product_ids(product_ids):
+    variants = ProductVariant.objects.filter(product_id__in=product_ids).order_by("sort_order")
+    v_ids = [v.id for v in variants]
+
+    sizes = VariantSize.objects.filter(variant_id__in=v_ids)
+    sizes_by_variant = {}
+    for s in sizes:
+        sizes_by_variant.setdefault(s.variant_id, []).append({
+            "id": s.id, "size": s.size_name, "sizeName": s.size_name, "stock": s.stock
+        })
+
+    images = VariantImage.objects.filter(variant_id__in=v_ids).order_by("sort_order")
+    images_by_variant = {}
+    for img in images:
+        images_by_variant.setdefault(img.variant_id, []).append(img.image_url)
+
+    # Fetch variation attributes from variant_value_pivot
+    attrs_by_variant = {}
+    if v_ids:
+        from db.models import VariantValuePivot
+        try:
+            pivots = VariantValuePivot.objects.filter(variant_id__in=v_ids).select_related("variable_value__variable")
+            for p in pivots:
+                if p.variable_value and p.variable_value.variable:
+                    var_name = p.variable_value.variable.name
+                    val_label = p.variable_value.label
+                    if var_name and val_label:
+                        attrs_by_variant.setdefault(p.variant_id, {})[var_name] = val_label
+        except Exception as err:
+            print(f"[Warning fetching variant attributes]: {err}")
+
+    res_map = {}
+    for v in variants:
+        imgs = images_by_variant.get(v.id, [])
+        szs = sizes_by_variant.get(v.id, [])
+        attrs = attrs_by_variant.get(v.id, {})
+        v_dict = {
+            "id": v.id,
+            "productId": v.product_id,
+            "attributes": attrs,
+            "price": float(v.price),
+            "mrp": float(v.mrp or 0),
+            "stock": v.stock,
+            "sortOrder": v.sort_order,
+            "image": imgs[0] if imgs else None,
+            "images": imgs,
+            "sizes": szs,
+        }
+        res_map.setdefault(v.product_id, []).append(v_dict)
+
+    return res_map
+
+def fetch_product_metadata_map(product_ids):
+    descriptions = {d.product_id: d for d in ProductDescription.objects.filter(product_id__in=product_ids)}
+    inventories = {i.product_id: i for i in ProductInventory.objects.filter(product_id__in=product_ids)}
+    policies = {p.product_id: p for p in ProductPolicy.objects.filter(product_id__in=product_ids)}
+    shipping = {s.product_id: s for s in ProductShipping.objects.filter(product_id__in=product_ids)}
+    tax = {t.product_id: t for t in ProductTax.objects.filter(product_id__in=product_ids)}
+    seo = {s.product_id: s for s in ProductSeo.objects.filter(product_id__in=product_ids)}
+    filters = {f.product_id: f for f in ProductFilter.objects.filter(product_id__in=product_ids)}
+
+    res_map = {}
+    for pid in product_ids:
+        meta = {}
+        d = descriptions.get(pid)
+        if d:
+            meta["description"] = {
+                "short_description": d.short_description,
+                "highlights": d.highlights or [],
+                "full_description": d.full_description,
+                "wash_care": d.wash_care or [],
+                "package_contents": d.package_contents or [],
+                "specifications": d.specifications or [],
+            }
+        i = inventories.get(pid)
+        if i:
+            meta["inventory"] = {
+                "sku": i.sku,
+                "manage_stock": i.manage_stock,
+                "stock_quantity": i.stock_quantity,
+                "low_stock_threshold": i.low_stock_threshold,
+                "stock_status": i.stock_status,
+            }
+        p = policies.get(pid)
+        if p:
+            meta["policies"] = {
+                "return_policy": p.return_policy,
+                "warranty_period": p.warranty_period,
+                "service_badges": p.service_badges or [],
+            }
+        s = shipping.get(pid)
+        if s:
+            meta["shipping"] = {
+                "weight": float(s.weight) if s.weight else None,
+                "length": float(s.length) if s.length else None,
+                "width": float(s.width) if s.width else None,
+                "height": float(s.height) if s.height else None,
+                "shipping_class": s.shipping_class,
+                "package_type": s.package_type,
+                "fragile": s.fragile,
+            }
+        t = tax.get(pid)
+        if t:
+            meta["tax"] = {
+                "tax_class": t.tax_class,
+                "gst_rate": float(t.gst_rate) if t.gst_rate else 0.0,
+                "hsn_code": t.hsn_code,
+                "tax_included": t.tax_included,
+            }
+        se = seo.get(pid)
+        if se:
+            meta["seo"] = {
+                "meta_title": se.meta_title,
+                "meta_description": se.meta_description,
+                "canonical_url": se.canonical_url,
+                "keywords": se.keywords or [],
+            }
+        f = filters.get(pid)
+        if f:
+            meta["filters"] = {
+                "tags": f.tags or [],
+                "fabric": f.fabric,
+                "pattern": f.pattern,
+                "sleeve": f.sleeve,
+                "neck": f.neck,
+                "fit": f.fit,
+                "occasion": f.occasion,
+                "season": f.season,
+                "color_family": f.color_family,
+            }
+        res_map[pid] = meta
+
+    return res_map

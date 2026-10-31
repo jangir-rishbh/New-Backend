@@ -1,0 +1,40 @@
+from django.urls import path, re_path, include
+from routes.auth.views import (
+    SignupView,
+    LoginView,
+    LoginVerifyOtpView,
+    LoginSendVerifyOtpView,
+    LoginVerifyEmailView,
+    LoginSendEmailOtpView,
+    LoginSendMobileOtpView,
+    RefreshTokenView,
+    LogoutView,
+    CheckAdminView,
+    CheckEmailView,
+    SendOtpView,
+    VerifyOtpView,
+    SendResetOtpView,
+    VerifyResetOtpView,
+    ResetPasswordView,
+)
+
+urlpatterns = [
+    re_path(r"^signup/?$", SignupView.as_view()),
+    re_path(r"^login/?$", LoginView.as_view()),
+    re_path(r"^login/verify-otp/?$", LoginVerifyOtpView.as_view()),
+    re_path(r"^login/send-verify-otp/?$", LoginSendVerifyOtpView.as_view()),
+    re_path(r"^login/verify-email/?$", LoginVerifyEmailView.as_view()),
+    re_path(r"^login/send-email-otp/?$", LoginSendEmailOtpView.as_view()),
+    re_path(r"^login/send-mobile-otp/?$", LoginSendMobileOtpView.as_view()),
+    re_path(r"^logout/?$", LogoutView.as_view()),
+    re_path(r"^refresh/?$", RefreshTokenView.as_view()),
+    re_path(r"^check-admin/?$", CheckAdminView.as_view()),
+    re_path(r"^check-email/?$", CheckEmailView.as_view()),
+    re_path(r"^send-otp/?$", SendOtpView.as_view()),
+    re_path(r"^verify-otp/?$", VerifyOtpView.as_view()),
+    re_path(r"^send-reset-otp/?$", SendResetOtpView.as_view()),
+    re_path(r"^verify-reset-otp/?$", VerifyResetOtpView.as_view()),
+    re_path(r"^reset-password/?$", ResetPasswordView.as_view()),
+    re_path(r"^profile/?", include("routes.profile.urls")),
+]
+

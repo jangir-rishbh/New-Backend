@@ -1,0 +1,112 @@
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from rest_framework import status
+from rest_framework.permissions import AllowAny
+from django.db.models import Count
+from db.models import Category, Product
+
+class CategoryTreeListView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        try:
+            all_cats = Category.objects.filter(is_active=True).order_by("sort_order")
+
+            # Product counts map
+            product_counts = (
+                Product.objects.filter(category__isnull=False)
+                .values("category_id")
+                .annotate(total=Count("id"))
+            )
+            count_map = {p["category_id"]: p["total"] for p in product_counts}
+
+            categories = []
+            for c in all_cats:
+                categories.append({
+                    "id": c.id,
+                    "name": c.name,
+                    "slug": c.slug,
+                    "description": c.description or None,
+                    "imageUrl": c.image_url or None,
+                    "image_url": c.image_url or None,
+                    "parentId": c.parent_id if c.parent_id else None,
+                    "parent_id": c.parent_id if c.parent_id else None,
+                    "sortOrder": c.sort_order,
+                    "sort_order": c.sort_order,
+                    "showOnHome": c.show_on_home,
+                    "show_on_home": c.show_on_home,
+                    "isActive": c.is_active,
+                    "is_active": c.is_active,
+                    "products": count_map.get(c.id, 0),
+                    "product_count": count_map.get(c.id, 0),
+                })
+
+            roots = [c for c in categories if c["parentId"] is None]
+            tree = []
+            for r in roots:
+                children = [c for c in categories if c["parentId"] == r["id"]]
+                r_dict = dict(r)
+                r_dict["children"] = children
+                tree.append(r_dict)
+
+            return Response({
+                "success": True,
+                "data": tree,
+                "categories": tree,
+                "all": categories,
+            }, status=status.HTTP_200_OK)
+        except Exception as err:
+            return Response({
+                "success": False,
+                "message": f"Failed to fetch categories: {str(err)}"
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+class CategoryDetailView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, slug):
+        clean_slug = str(slug).strip().lower()
+        cat = Category.objects.filter(slug=clean_slug).first()
+        if not cat:
+            return Response({"success": False, "message": "Category not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        children_qs = Category.objects.filter(parent=cat, is_active=True).order_by("sort_order")
+        children = [
+            {
+                "id": c.id,
+                "name": c.name,
+                "slug": c.slug,
+                "description": c.description,
+                "imageUrl": c.image_url,
+                "image_url": c.image_url,
+                "parentId": c.parent_id,
+                "parent_id": c.parent_id,
+                "sortOrder": c.sort_order,
+                "sort_order": c.sort_order,
+                "showOnHome": c.show_on_home,
+                "show_on_home": c.show_on_home,
+                "isActive": c.is_active,
+                "is_active": c.is_active,
+            }
+            for c in children_qs
+        ]
+
+        data = {
+            "id": cat.id,
+            "name": cat.name,
+            "slug": cat.slug,
+            "description": cat.description,
+            "imageUrl": cat.image_url,
+            "image_url": cat.image_url,
+            "parentId": cat.parent_id,
+            "parent_id": cat.parent_id,
+            "sortOrder": cat.sort_order,
+            "sort_order": cat.sort_order,
+            "showOnHome": cat.show_on_home,
+            "show_on_home": cat.show_on_home,
+            "isActive": cat.is_active,
+            "is_active": cat.is_active,
+            "children": children,
+        }
+
+        return Response({"success": True, "data": data}, status=status.HTTP_200_OK)
