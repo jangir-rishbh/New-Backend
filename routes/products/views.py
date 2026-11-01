@@ -1,11 +1,13 @@
 import time
+import math
 import hashlib
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import AllowAny
+from django.db.models import Q
 
-from db.models import Product
+from db.models import Product, ProductInventory
 from config.product_cache import (
     KEYS,
     get_catalog_version,
@@ -16,7 +18,9 @@ from config.product_cache import (
 )
 from utils.product_helpers import (
     to_api_product,
+    to_listing_api_product,
     fetch_variants_by_product_ids,
+    fetch_listing_variants_by_product_ids,
     fetch_product_metadata_map,
 )
 
@@ -46,6 +50,26 @@ class ProductListView(APIView):
             except ValueError:
                 return Response({"success": False, "message": "Invalid category id."}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Pagination parameters (Default 12 items for progressive loading)
+        try:
+            page = max(1, int(request.query_params.get("page", 1)))
+        except (ValueError, TypeError):
+            page = 1
+
+        try:
+            limit_param = request.query_params.get("limit")
+            if limit_param is not None and limit_param.strip().lower() in ("all", "0"):
+                limit = 100  # Safe upper cap
+            elif limit_param is not None:
+                limit = max(1, min(100, int(limit_param)))
+            else:
+                limit = 12
+        except (ValueError, TypeError):
+            limit = 12
+
+        search_query = (request.query_params.get("search") or request.query_params.get("q") or "").strip()
+        sort_query = (request.query_params.get("sort") or "id").strip().lower()
+
         # 1. Try Redis cache first
         query_key = normalize_listing_query(request.query_params)
         catalog_version = get_catalog_version()
@@ -72,26 +96,74 @@ class ProductListView(APIView):
             return Response(cached, status=status.HTTP_200_OK)
 
         # 2. Cache miss -> query DB
-        qs = Product.objects.all().order_by("id")
+        qs = Product.objects.all()
+
+        # Category filter
         if category_id is not None:
             qs = qs.filter(category_id=category_id)
 
-        products = list(qs)
+        # Search filter
+        if search_query:
+            qs = qs.filter(
+                Q(name__icontains=search_query) |
+                Q(brand__icontains=search_query) |
+                Q(slug__icontains=search_query)
+            )
+
+        # Active products only if status field exists
+        qs = qs.filter(Q(status="active") | Q(status__isnull=True))
+
+        # Sorting
+        if sort_query in ("newest", "-created_at"):
+            qs = qs.order_by("-created_at", "-id")
+        elif sort_query in ("price_asc", "price_low", "price"):
+            qs = qs.order_by("selling_price", "id")
+        elif sort_query in ("price_desc", "price_high", "-price"):
+            qs = qs.order_by("-selling_price", "-id")
+        elif sort_query in ("popular", "rating"):
+            qs = qs.order_by("-id")
+        else:
+            qs = qs.order_by("id")
+
+        # Total count for pagination metadata
+        total = qs.count()
+        total_pages = math.ceil(total / limit) if limit else 1
+        has_next_page = page < total_pages
+        has_prev_page = page > 1
+
+        # Database slice — only fetch requested batch!
+        start_idx = (page - 1) * limit
+        end_idx = start_idx + limit
+        products = list(qs[start_idx:end_idx])
         product_ids = [p.id for p in products]
 
-        variants_map = fetch_variants_by_product_ids(product_ids) if product_ids else {}
-        metadata_map = fetch_product_metadata_map(product_ids) if product_ids else {}
+        # Ultra-fast batch fetch: Only fetch variants & inventory stock for the batch!
+        variants_map = fetch_listing_variants_by_product_ids(product_ids) if product_ids else {}
+        stock_map = {
+            i.product_id: i.stock_quantity
+            for i in ProductInventory.objects.filter(product_id__in=product_ids)
+        } if product_ids else {}
 
         data_list = []
         for p in products:
             vars_list = variants_map.get(p.id)
-            meta = metadata_map.get(p.id)
-            data_list.append(to_api_product(p, vars_list, meta))
+            stock_qty = stock_map.get(p.id, 0)
+            data_list.append(to_listing_api_product(p, vars_list, stock_qty))
+
+        pagination_meta = {
+            "page": page,
+            "limit": limit,
+            "total": total,
+            "totalPages": total_pages,
+            "hasNextPage": has_next_page,
+            "hasPrevPage": has_prev_page,
+        }
 
         response_body = {
             "success": True,
             "data": data_list,
             "products": data_list,
+            "pagination": pagination_meta,
         }
 
         # 3. Cache public listing
@@ -104,7 +176,7 @@ class ProductListView(APIView):
             endpoint="/api/products",
             response_time_ms=resp_time,
             status="db_success",
-            details=f"{query_key} ({len(products)} items)"
+            details=f"{query_key} (page={page}, items={len(products)}/{total})"
         )
 
         return Response(response_body, status=status.HTTP_200_OK)

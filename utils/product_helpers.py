@@ -156,6 +156,7 @@ def fetch_variants_by_product_ids(product_ids):
 
     return res_map
 
+
 def fetch_product_metadata_map(product_ids):
     descriptions = {d.product_id: d for d in ProductDescription.objects.filter(product_id__in=product_ids)}
     inventories = {i.product_id: i for i in ProductInventory.objects.filter(product_id__in=product_ids)}
@@ -237,3 +238,112 @@ def fetch_product_metadata_map(product_ids):
         res_map[pid] = meta
 
     return res_map
+
+def fetch_listing_variants_by_product_ids(product_ids):
+    """
+    Optimized variant fetcher for storefront listing grids.
+    Executes only 2 batch queries:
+    1. ProductVariant (price, mrp, stock, sort_order)
+    2. VariantImage (image_url, sort_order)
+    Skips sizes, attribute pivots, and join operations not needed for cards.
+    """
+    if not product_ids:
+        return {}
+    variants = ProductVariant.objects.filter(product_id__in=product_ids).order_by("sort_order")
+    v_ids = [v.id for v in variants]
+
+    images = VariantImage.objects.filter(variant_id__in=v_ids).order_by("sort_order") if v_ids else []
+    images_by_variant = {}
+    for img in images:
+        images_by_variant.setdefault(img.variant_id, []).append(img.image_url)
+
+    res_map = {}
+    for v in variants:
+        imgs = images_by_variant.get(v.id, [])
+        v_dict = {
+            "id": v.id,
+            "productId": v.product_id,
+            "attributes": {},
+            "price": float(v.price),
+            "mrp": float(v.mrp or 0),
+            "stock": v.stock,
+            "sortOrder": v.sort_order,
+            "image": imgs[0] if imgs else None,
+            "images": imgs,
+            "sizes": [],
+        }
+        res_map.setdefault(v.product_id, []).append(v_dict)
+
+    return res_map
+
+def to_listing_api_product(row, variants=None, default_stock=0):
+    """
+    High-performance, lean serializer for storefront product cards.
+    Omits heavy metadata (wash_care, SEO, shipping, tax) to minimize payload and DB overhead.
+    """
+    if not row:
+        return None
+    variant_list = variants if isinstance(variants, list) else []
+
+    row_selling_price = float(row.selling_price) if row.selling_price is not None else None
+    row_mrp = float(row.mrp) if row.mrp is not None else None
+    row_cost_price = float(row.cost_price) if row.cost_price is not None else None
+
+    if variant_list:
+        base_price = min(float(v.get("price") or 0) for v in variant_list)
+        total_stock = sum(int(v.get("stock") or 0) for v in variant_list)
+    else:
+        base_price = row_selling_price or 0.0
+        total_stock = int(default_stock or 0)
+
+    primary_image = None
+    for v in variant_list:
+        imgs = v.get("images") or []
+        if imgs and len(imgs) > 0:
+            primary_image = imgs[0]
+            break
+
+    selling_price = row_selling_price if row_selling_price is not None else base_price
+
+    discount = 0
+    if row_mrp and selling_price and row_mrp > selling_price:
+        discount = round(((row_mrp - selling_price) / row_mrp) * 100)
+
+    formatted_variants = []
+    for v in variant_list:
+        v_mrp = float(v.get("mrp") or 0)
+        v_price = float(v.get("price") or 0)
+        v_disc = round(((v_mrp - v_price) / v_mrp) * 100) if (v_mrp and v_price and v_mrp > v_price) else 0
+        v_copy = dict(v)
+        v_copy["discount"] = v_disc
+        if not isinstance(v_copy.get("attributes"), dict):
+            v_copy["attributes"] = {}
+        formatted_variants.append(v_copy)
+
+    return {
+        "id": row.id,
+        "name": row.name,
+        "title": row.name,
+        "description": getattr(row, "description", "") or "",
+        "categoryId": row.category_id if hasattr(row, "category_id") else (row.category.id if row.category else None),
+        "price": selling_price,
+        "sellingPrice": selling_price,
+        "mrp": row_mrp,
+        "costPrice": row_cost_price,
+        "pricingMode": row.pricing_mode or "same_price",
+        "discount": discount,
+        "stock": total_stock,
+        "image": primary_image,
+        "rating": float(getattr(row, "rating_cache", 0) or 0),
+        "isNew": bool(row.is_new),
+        "isVariableProduct": bool(row.is_variable),
+        "slug": row.slug,
+        "brand": row.brand,
+        "status": row.status or "active",
+        "videoUrl": row.video_url,
+        "createdAt": row.created_at.isoformat() if hasattr(row.created_at, "isoformat") else str(row.created_at),
+        "variants": formatted_variants,
+    }
+
+    return res_map
+

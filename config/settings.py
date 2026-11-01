@@ -76,8 +76,10 @@ if DB_MODE == "production":
             "PASSWORD": parsed.password,
             "HOST": parsed.hostname,
             "PORT": parsed.port or 5432,
+            "CONN_MAX_AGE": 600,
+            "DISABLE_SERVER_SIDE_CURSORS": True,
             "OPTIONS": {
-                "sslmode": "require",
+                "sslmode": "require", "connect_timeout": 5,
             },
         }
     }

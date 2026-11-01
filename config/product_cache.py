@@ -5,6 +5,7 @@ import math
 import random
 import string
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from config.redis_client import redis_client
 
 DEFAULT_TTLS = {
@@ -46,11 +47,26 @@ def safe_parse(val):
     except Exception:
         return val
 
-def record_metric(metric_type: str):
+_bg_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="cache_bg")
+
+def _async_record_metric(metric_type: str):
     try:
         redis_client.hincrby(KEYS.metrics, metric_type, 1)
+    except Exception:
+        pass
+
+def record_metric(metric_type: str):
+    try:
+        _bg_executor.submit(_async_record_metric, metric_type)
     except Exception as err:
         print(f"[Cache Metric Error] Failed to record {metric_type}: {err}")
+
+def _async_record_cache_activity(event: dict):
+    try:
+        redis_client.lpush(KEYS.activityList, json.dumps(event))
+        redis_client.ltrim(KEYS.activityList, 0, MAX_ACTIVITY_EVENTS - 1)
+    except Exception:
+        pass
 
 def record_cache_activity(event_type, product_id=None, product_name=None, endpoint="", response_time_ms=0, status="cached", details=None):
     try:
@@ -66,8 +82,8 @@ def record_cache_activity(event_type, product_id=None, product_name=None, endpoi
             "status": str(status or "cached"),
             "details": str(details)[:120] if details else None,
         }
-        redis_client.lpush(KEYS.activityList, json.dumps(event))
-        redis_client.ltrim(KEYS.activityList, 0, MAX_ACTIVITY_EVENTS - 1)
+        _bg_executor.submit(_async_record_cache_activity, event)
+
     except Exception as err:
         print(f"[Cache Activity Log Warning]: {err}")
 
@@ -196,13 +212,21 @@ def update_cache_settings(new_settings: dict):
             raise RuntimeError(f"Failed to update cache settings in Redis: {err}")
     return settings
 
+_catalog_version_cache = {"version": 1, "expires_at": 0.0}
+
 def get_catalog_version():
+    global _catalog_version_cache
+    now = time.time()
+    if now < _catalog_version_cache["expires_at"]:
+        return _catalog_version_cache["version"]
     try:
         version = redis_client.get(KEYS.catalogVersion)
         if version is None:
             redis_client.set(KEYS.catalogVersion, "1")
             return 1
-        return int(version)
+        v = int(version)
+        _catalog_version_cache = {"version": v, "expires_at": now + 30.0}
+        return v
     except Exception:
         return 1
 
@@ -233,6 +257,8 @@ def set_cache(key: str, data, ttl: int = 60):
         return False
 
 def invalidate_catalog_cache():
+    global _catalog_version_cache
+    _catalog_version_cache["expires_at"] = 0.0
     try:
         try:
             redis_client.incrby(KEYS.catalogVersion, 1)
