@@ -9,8 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 from config.redis_client import redis_client
 
 DEFAULT_TTLS = {
-    "productDetails": 60,
-    "productListings": 60,
+    "productDetails": 86400,  # 24 hours (auto-invalidated on admin edits)
+    "productListings": 300,
     "categories": 300,
     "homepage": 120,
 }

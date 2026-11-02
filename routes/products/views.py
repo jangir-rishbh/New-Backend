@@ -243,7 +243,7 @@ class ProductDetailView(APIView):
         }
 
         settings_cache = get_cache_settings()
-        ttl = settings_cache.get("productDetails", 60)
+        ttl = settings_cache.get("productDetails", 86400)
         set_cache(cache_key, response_body, ttl=ttl)
 
         resp_time = (time.time() - start_time) * 1000
