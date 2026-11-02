@@ -256,9 +256,27 @@ def set_cache(key: str, data, ttl: int = 60):
         print(f"[Cache SET Error for {key}]: {err}")
         return False
 
+def _notify_frontend_revalidation():
+    def _ping():
+        for port in (3000,):
+            try:
+                import urllib.request
+                url = f"http://127.0.0.1:{port}/api/revalidate"
+                payload = json.dumps({"secret": "mb-secret-revalidate-token", "tag": "products"}).encode("utf-8")
+                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=1.5):
+                    pass
+            except Exception:
+                pass
+    try:
+        _bg_executor.submit(_ping)
+    except Exception:
+        pass
+
 def invalidate_catalog_cache():
     global _catalog_version_cache
     _catalog_version_cache["expires_at"] = 0.0
+    _notify_frontend_revalidation()
     try:
         try:
             redis_client.incrby(KEYS.catalogVersion, 1)
@@ -281,6 +299,7 @@ def invalidate_catalog_cache():
         return {"success": False, "error": str(err)}
 
 def invalidate_product_cache(product_id: int):
+    _notify_frontend_revalidation()
     try:
         key = KEYS.productDetail(product_id)
         redis_client.delete(key)

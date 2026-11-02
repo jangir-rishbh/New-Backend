@@ -5,7 +5,10 @@ from datetime import datetime, timezone, timedelta
 from django.conf import settings
 from db.models import RefreshToken, Profile
 
-COOKIE_NAME = "mb_refresh_token"
+CUSTOMER_COOKIE_NAME = "mb_refresh_token"
+ADMIN_COOKIE_NAME = "mb_admin_refresh_token"
+COOKIE_NAME = CUSTOMER_COOKIE_NAME
+
 REFRESH_TOKEN_DAYS = getattr(settings, "REFRESH_TOKEN_EXPIRES_DAYS", 30)
 REFRESH_TTL = timedelta(days=REFRESH_TOKEN_DAYS)
 CONCURRENCY_GRACE_SECONDS = 15
@@ -18,10 +21,13 @@ def hash_token(raw_token: str) -> str:
         return ""
     return hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
 
-def get_cookie_options():
+def get_cookie_name(is_admin: bool = False) -> str:
+    return ADMIN_COOKIE_NAME if is_admin else CUSTOMER_COOKIE_NAME
+
+def get_cookie_options(is_admin: bool = False):
     is_prod = not getattr(settings, "DEBUG", True)
     return {
-        "key": COOKIE_NAME,
+        "key": get_cookie_name(is_admin),
         "httponly": True,
         "secure": is_prod,
         "samesite": "None" if is_prod else "Lax",
@@ -29,8 +35,8 @@ def get_cookie_options():
         "max_age": int(REFRESH_TTL.total_seconds()),
     }
 
-def set_refresh_cookie(response, raw_token: str):
-    opts = get_cookie_options()
+def set_refresh_cookie(response, raw_token: str, is_admin: bool = False):
+    opts = get_cookie_options(is_admin=is_admin)
     response.set_cookie(
         key=opts["key"],
         value=raw_token,
@@ -41,8 +47,8 @@ def set_refresh_cookie(response, raw_token: str):
         samesite=opts["samesite"]
     )
 
-def clear_refresh_cookie(response):
-    opts = get_cookie_options()
+def clear_refresh_cookie(response, is_admin: bool = False):
+    opts = get_cookie_options(is_admin=is_admin)
     response.delete_cookie(
         key=opts["key"],
         path=opts["path"],
@@ -166,4 +172,3 @@ def revoke_session_by_token(raw_token: str):
         token_hash=token_hash,
         revoked_at__isnull=True
     ).update(revoked_at=now)
-

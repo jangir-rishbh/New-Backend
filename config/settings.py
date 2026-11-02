@@ -180,6 +180,8 @@ CORS_ALLOW_HEADERS = [
     "x-csrftoken",
     "x-requested-with",
     "x-admin-user-id",
+    "x-app-client",
+    "x-refresh-token",
 ]
 
 # Custom CORS check function

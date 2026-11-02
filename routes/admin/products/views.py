@@ -1,22 +1,300 @@
 import math
+import logging
+from decimal import Decimal, InvalidOperation
+from django.db import transaction, connection
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from middlewares.require_admin import IsAdminUserStrict
 from db.models import (
-    Product, ProductVariant, VariantSize, VariantImage,
-    ProductDescription, ProductInventory
+    Category, Product, ProductVariant, VariantSize, VariantImage,
+    ProductDescription, ProductInventory, ProductPolicy,
+    ProductShipping, ProductTax, ProductSeo, ProductFilter,
+    Variable, VariableValue, OrderItem, Cart
 )
 from utils.product_helpers import (
     to_api_product,
     fetch_variants_by_product_ids,
     fetch_product_metadata_map,
+    to_list,
+    to_spec_list,
 )
 from utils.slugify_utils import slugify
 from config.product_cache import (
     invalidate_catalog_cache,
     invalidate_product_cache,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def parse_decimal(val, default=None):
+    if val is None or val == "":
+        return default
+    try:
+        return float(Decimal(str(val).strip()))
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+
+
+def parse_int(val, default=0):
+    if val is None or val == "":
+        return default
+    try:
+        return int(float(str(val).strip()))
+    except (ValueError, TypeError):
+        return default
+
+
+def parse_category_id(val):
+    if val is None or val == "" or val == 0 or val == "0":
+        return None
+    try:
+        cat_id = int(val)
+        if Category.objects.filter(id=cat_id).exists():
+            return cat_id
+        return None
+    except (ValueError, TypeError):
+        return None
+
+
+def save_product_metadata(product, body):
+    """
+    Safely upserts all auxiliary metadata tables:
+    ProductDescription, ProductInventory, ProductPolicy, ProductShipping, ProductTax, ProductSeo, ProductFilter.
+    """
+    # 1. ProductDescription
+    desc_in = body.get("details", {}).get("description") or body.get("descriptionDetails") or {}
+    short_desc = body.get("shortDescription") or desc_in.get("shortDescription") or desc_in.get("short_description")
+    full_desc = body.get("fullDescription") or body.get("description") or desc_in.get("fullDescription") or desc_in.get("full_description")
+    highlights = body.get("highlights") or desc_in.get("highlights") or []
+    specifications = body.get("specifications") or desc_in.get("specifications") or []
+    wash_care = body.get("washCare") or desc_in.get("wash_care") or []
+    package_contents = body.get("packageContents") or desc_in.get("package_contents") or []
+
+    if short_desc or full_desc or highlights or specifications or wash_care or package_contents:
+        d, _ = ProductDescription.objects.get_or_create(product=product)
+        if short_desc is not None:
+            d.short_description = str(short_desc).strip() or None
+        if full_desc is not None:
+            d.full_description = str(full_desc).strip() or None
+        if highlights is not None:
+            d.highlights = to_list(highlights)
+        if specifications is not None:
+            d.specifications = to_spec_list(specifications)
+        if wash_care is not None:
+            d.wash_care = to_list(wash_care)
+        if package_contents is not None:
+            d.package_contents = to_list(package_contents)
+        d.save()
+
+    # 2. ProductInventory
+    inv_in = body.get("inventory") or {}
+    sku = body.get("sku") or inv_in.get("sku")
+    manage_stock = body.get("manageStock") if body.get("manageStock") is not None else inv_in.get("manageStock", True)
+    stock_qty = body.get("stockQuantity") or body.get("stock") or inv_in.get("stockQuantity") or inv_in.get("stock_quantity")
+    low_stock = body.get("lowStockThreshold") or body.get("lowStockAlert") or inv_in.get("lowStockThreshold") or inv_in.get("low_stock_threshold")
+    stock_status = body.get("stockStatus") or inv_in.get("stockStatus") or inv_in.get("stock_status")
+
+    if sku is not None or stock_qty is not None or low_stock is not None or stock_status is not None:
+        inv, _ = ProductInventory.objects.get_or_create(product=product)
+        if sku is not None:
+            inv.sku = str(sku).strip() or None
+        if manage_stock is not None:
+            inv.manage_stock = bool(manage_stock)
+        if stock_qty is not None:
+            inv.stock_quantity = parse_int(stock_qty, default=0)
+        if low_stock is not None:
+            inv.low_stock_threshold = parse_int(low_stock, default=5)
+        if stock_status is not None:
+            inv.stock_status = str(stock_status).strip() or ("in_stock" if inv.stock_quantity > 0 else "out_of_stock")
+        else:
+            inv.stock_status = "in_stock" if inv.stock_quantity > 0 else "out_of_stock"
+        inv.save()
+
+    # 3. ProductPolicy
+    pol_in = body.get("policies") or body.get("details", {}).get("policies") or {}
+    ret_pol = body.get("returnPolicy") or pol_in.get("returnPolicy") or pol_in.get("return_policy")
+    war_per = body.get("warrantyPeriod") or pol_in.get("warrantyPeriod") or pol_in.get("warranty_period")
+    badges = body.get("serviceBadges") or pol_in.get("serviceBadges") or pol_in.get("service_badges")
+
+    cleaned_badges = to_list(badges) if badges is not None else []
+    if ret_pol or war_per or len(cleaned_badges) > 0:
+        pol, _ = ProductPolicy.objects.get_or_create(product=product)
+        if ret_pol is not None:
+            pol.return_policy = str(ret_pol).strip() or "7 Days Return & Exchange"
+        if war_per is not None:
+            pol.warranty_period = str(war_per).strip() or "No Warranty"
+        if badges is not None:
+            pol.service_badges = cleaned_badges
+        pol.save()
+
+    # 4. ProductShipping
+    ship_in = body.get("shipping") or {}
+    if ship_in:
+        s, _ = ProductShipping.objects.get_or_create(product=product)
+        if "weight" in ship_in:
+            s.weight = parse_decimal(ship_in["weight"])
+        if "length" in ship_in:
+            s.length = parse_decimal(ship_in["length"])
+        if "width" in ship_in:
+            s.width = parse_decimal(ship_in["width"])
+        if "height" in ship_in:
+            s.height = parse_decimal(ship_in["height"])
+        if "shippingClass" in ship_in or "shipping_class" in ship_in:
+            s.shipping_class = str(ship_in.get("shippingClass") or ship_in.get("shipping_class") or "standard").strip()
+        if "packageType" in ship_in or "package_type" in ship_in:
+            s.package_type = str(ship_in.get("packageType") or ship_in.get("package_type") or "box").strip()
+        if "fragile" in ship_in:
+            s.fragile = bool(ship_in["fragile"])
+        s.save()
+
+    # 5. ProductTax
+    tax_in = body.get("tax") or {}
+    if tax_in:
+        t, _ = ProductTax.objects.get_or_create(product=product)
+        if "taxClass" in tax_in or "tax_class" in tax_in:
+            t.tax_class = str(tax_in.get("taxClass") or tax_in.get("tax_class") or "standard").strip()
+        if "gstRate" in tax_in or "gst_rate" in tax_in:
+            t.gst_rate = parse_decimal(tax_in.get("gstRate") or tax_in.get("gst_rate"), default=0.0)
+        if "hsnCode" in tax_in or "hsn_code" in tax_in:
+            t.hsn_code = str(tax_in.get("hsnCode") or tax_in.get("hsn_code") or "").strip() or None
+        if "taxIncludedInPrice" in tax_in or "tax_included" in tax_in:
+            t.tax_included = bool(tax_in.get("taxIncludedInPrice") if "taxIncludedInPrice" in tax_in else tax_in.get("tax_included"))
+        t.save()
+
+    # 6. ProductSeo
+    seo_in = body.get("seo") or {}
+    if seo_in:
+        se, _ = ProductSeo.objects.get_or_create(product=product)
+        if "metaTitle" in seo_in or "meta_title" in seo_in:
+            se.meta_title = str(seo_in.get("metaTitle") or seo_in.get("meta_title") or "").strip() or None
+        if "metaDescription" in seo_in or "meta_description" in seo_in:
+            se.meta_description = str(seo_in.get("metaDescription") or seo_in.get("meta_description") or "").strip() or None
+        if "canonicalUrl" in seo_in or "canonical_url" in seo_in:
+            se.canonical_url = str(seo_in.get("canonicalUrl") or seo_in.get("canonical_url") or "").strip() or None
+        if "keywords" in seo_in:
+            se.keywords = to_list(seo_in["keywords"])
+        se.save()
+
+    # 7. ProductFilter
+    filt_in = body.get("filters") or {}
+    tags_in = body.get("tags") or filt_in.get("tags") or []
+    if filt_in or tags_in:
+        f, _ = ProductFilter.objects.get_or_create(product=product)
+        if tags_in is not None:
+            f.tags = to_list(tags_in)
+        for attr in ("fabric", "pattern", "sleeve", "neck", "fit", "occasion", "season"):
+            if attr in filt_in:
+                val = str(filt_in[attr] or "").strip()
+                setattr(f, attr, val or None)
+        if "colorFamily" in filt_in or "color_family" in filt_in:
+            val = str(filt_in.get("colorFamily") or filt_in.get("color_family") or "").strip()
+            f.color_family = val or None
+        f.save()
+
+
+def sync_product_variants(product, variants_in):
+    """
+    Safely synchronizes variants, images, sizes, and attributes for product.
+    Updates existing variants in-place to avoid breaking restricted foreign keys (OrderItem, Cart).
+    """
+    if not isinstance(variants_in, list):
+        return
+
+    # Build attribute resolution cache
+    val_map = {}
+    try:
+        var_values = list(VariableValue.objects.select_related("variable").all())
+        for vv in var_values:
+            if vv.variable and vv.variable.name and vv.label:
+                val_map[f"{vv.variable.name.lower()}::{vv.label.lower()}"] = vv.id
+    except Exception as err:
+        logger.warning("Could not build variable value map: %s", err)
+
+    existing_variants = list(ProductVariant.objects.filter(product=product).order_by("id"))
+    num_existing = len(existing_variants)
+    num_incoming = len(variants_in)
+
+    for idx, v in enumerate(variants_in):
+        price = parse_decimal(v.get("price"), default=product.selling_price or 0.0)
+        mrp = parse_decimal(v.get("mrp"), default=product.mrp or 0.0)
+        stock = parse_int(v.get("stock"), default=0)
+        sort_order = parse_int(v.get("sortOrder"), default=idx)
+
+        # Sizes
+        sizes_in = v.get("sizes") or []
+        if isinstance(sizes_in, list) and sizes_in:
+            size_stock_sum = sum(parse_int(sz.get("stock")) for sz in sizes_in if isinstance(sz, dict))
+            if size_stock_sum > 0:
+                stock = size_stock_sum
+
+        if idx < num_existing:
+            pv = existing_variants[idx]
+            pv.price = price
+            pv.mrp = mrp
+            pv.stock = stock
+            pv.sort_order = sort_order
+            pv.save()
+            VariantImage.objects.filter(variant=pv).delete()
+            VariantSize.objects.filter(variant=pv).delete()
+            with connection.cursor() as cursor:
+                cursor.execute("DELETE FROM variant_value_pivot WHERE variant_id = %s", [pv.id])
+        else:
+            pv = ProductVariant.objects.create(
+                product=product,
+                price=price,
+                mrp=mrp,
+                stock=stock,
+                sort_order=sort_order,
+            )
+
+        # Images
+        imgs_in = v.get("images") or []
+        if not imgs_in and v.get("image"):
+            imgs_in = [v["image"]]
+        for img_idx, img_url in enumerate(imgs_in):
+            if img_url and str(img_url).strip():
+                VariantImage.objects.create(variant=pv, image_url=str(img_url).strip(), sort_order=img_idx)
+
+        # Sizes
+        for sz in sizes_in:
+            if isinstance(sz, dict):
+                s_name = str(sz.get("sizeName") or sz.get("name") or sz.get("size") or "").strip()
+                s_stock = parse_int(sz.get("stock"), default=0)
+                if s_name:
+                    VariantSize.objects.create(variant=pv, size_name=s_name, stock=s_stock)
+
+        # Attributes pivot
+        attrs = v.get("attributes")
+        if isinstance(attrs, dict) and attrs and val_map:
+            for k, val in attrs.items():
+                k_str = str(k).strip().lower()
+                val_str = str(val).strip().lower()
+                matched_id = val_map.get(f"{k_str}::{val_str}")
+                if matched_id:
+                    with connection.cursor() as cursor:
+                        cursor.execute(
+                            "INSERT INTO variant_value_pivot (variant_id, variable_value_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                            [pv.id, matched_id]
+                        )
+
+    # Surplus variants: clean up or preserve if referenced by orders/cart
+    if num_incoming < num_existing:
+        for pv in existing_variants[num_incoming:]:
+            has_orders = OrderItem.objects.filter(variant=pv).exists()
+            has_cart = Cart.objects.filter(variant=pv).exists()
+            if has_orders or has_cart:
+                pv.stock = 0
+                pv.save()
+            else:
+                try:
+                    pv.delete()
+                except Exception as del_err:
+                    logger.warning("Could not delete surplus variant %s: %s", pv.id, del_err)
+                    pv.stock = 0
+                    pv.save()
+
 
 class AdminProductListView(APIView):
     permission_classes = [IsAdminUserStrict]
@@ -55,69 +333,64 @@ class AdminProductListView(APIView):
         }, status=status.HTTP_200_OK)
 
     def post(self, request):
-        body = request.data or {}
-        name = body.get("name", "").strip()
-        if not name:
-            return Response({"success": False, "message": "Product name is required."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            body = request.data or {}
+            name = (body.get("name") or "").strip()
+            if not name:
+                return Response({"success": False, "message": "Product name is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        slug_val = body.get("slug") or slugify(name)
-        product = Product.objects.create(
-            name=name,
-            description=body.get("description", ""),
-            category_id=body.get("categoryId"),
-            is_variable=bool(body.get("isVariable", False)),
-            slug=slug_val,
-            brand=body.get("brand"),
-            status=body.get("status", "active"),
-            mrp=body.get("mrp"),
-            selling_price=body.get("sellingPrice") or body.get("price"),
-            cost_price=body.get("costPrice"),
-            pricing_mode=body.get("pricingMode", "same_price"),
-            video_url=body.get("videoUrl"),
-        )
+            slug_val = (body.get("slug") or slugify(name)).strip()
+            cat_id = parse_category_id(body.get("categoryId"))
+            is_var = bool(body.get("isVariableProduct") if "isVariableProduct" in body else body.get("isVariable", False))
 
-        # Meta description
-        ProductDescription.objects.create(
-            product=product,
-            short_description=body.get("shortDescription"),
-            full_description=body.get("fullDescription") or body.get("description", ""),
-            highlights=body.get("highlights", []),
-            specifications=body.get("specifications", []),
-            wash_care=body.get("washCare", []),
-            package_contents=body.get("packageContents", []),
-        )
+            with transaction.atomic():
+                product = Product.objects.create(
+                    name=name,
+                    category_id=cat_id,
+                    is_variable=is_var,
+                    slug=slug_val,
+                    brand=(body.get("brand") or "").strip() or None,
+                    status=body.get("status", "active"),
+                    mrp=parse_decimal(body.get("mrp")),
+                    selling_price=parse_decimal(body.get("sellingPrice") if "sellingPrice" in body else body.get("price")),
+                    cost_price=parse_decimal(body.get("costPrice")),
+                    pricing_mode=body.get("pricingMode", "same_price"),
+                    video_url=(body.get("videoUrl") or body.get("productVideoUrl") or "").strip() or None,
+                )
 
-        # Meta inventory
-        ProductInventory.objects.create(
-            product=product,
-            sku=body.get("sku"),
-            manage_stock=bool(body.get("manageStock", True)),
-            stock_quantity=int(body.get("stockQuantity") or body.get("stock") or 0),
-            low_stock_threshold=int(body.get("lowStockThreshold") or 5),
-            stock_status="in_stock" if int(body.get("stockQuantity") or body.get("stock") or 0) > 0 else "out_of_stock",
-        )
+                # Save auxiliary metadata
+                save_product_metadata(product, body)
 
-        # Variants
-        variants_in = body.get("variants") or []
-        for v in variants_in:
-            pv = ProductVariant.objects.create(
-                product=product,
-                price=v.get("price", 0),
-                mrp=v.get("mrp", 0),
-                stock=v.get("stock", 0),
-                sort_order=v.get("sortOrder", 0)
-            )
-            for img in v.get("images", []):
-                VariantImage.objects.create(variant=pv, image_url=img)
-            for sz in v.get("sizes", []):
-                VariantSize.objects.create(variant=pv, size_name=sz.get("sizeName") or sz.get("name"), stock=sz.get("stock", 0))
+                # Save variants
+                variants_in = body.get("variants") or []
+                if variants_in:
+                    sync_product_variants(product, variants_in)
+                elif not is_var:
+                    pv = ProductVariant.objects.create(
+                        product=product,
+                        price=product.selling_price or 0.0,
+                        mrp=product.mrp or 0.0,
+                        stock=parse_int(body.get("stock") or body.get("stockQuantity"), default=0),
+                        sort_order=0,
+                    )
+                    img_url = body.get("image")
+                    if img_url:
+                        VariantImage.objects.create(variant=pv, image_url=str(img_url).strip(), sort_order=0)
 
-        invalidate_catalog_cache()
-        return Response({
-            "success": True,
-            "message": "Product created successfully.",
-            "data": {"id": product.id, "name": product.name, "slug": product.slug}
-        }, status=status.HTTP_201_CREATED)
+            invalidate_catalog_cache()
+            variants_map = fetch_variants_by_product_ids([product.id])
+            meta_map = fetch_product_metadata_map([product.id])
+            data = to_api_product(product, variants_map.get(product.id), meta_map.get(product.id))
+
+            return Response({
+                "success": True,
+                "message": "Product created successfully.",
+                "data": data
+            }, status=status.HTTP_201_CREATED)
+        except Exception as e:
+            logger.exception("AdminProductListView.post error: %s", e)
+            return Response({"success": False, "message": f"Failed to create product: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
 
 class AdminProductDetailView(APIView):
     permission_classes = [IsAdminUserStrict]
@@ -133,37 +406,93 @@ class AdminProductDetailView(APIView):
         return Response({"success": True, "data": data}, status=status.HTTP_200_OK)
 
     def put(self, request, pk):
-        product = Product.objects.filter(id=pk).first()
-        if not product:
-            return Response({"success": False, "message": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            product = Product.objects.filter(id=pk).first()
+            if not product:
+                return Response({"success": False, "message": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        body = request.data or {}
-        for field in ("name", "description", "slug", "brand", "status", "video_url", "pricing_mode"):
-            if field in body:
-                setattr(product, field, body[field])
-        if "categoryId" in body: product.category_id = body["categoryId"]
-        if "isVariable" in body: product.is_variable = bool(body["isVariable"])
-        if "mrp" in body: product.mrp = body["mrp"]
-        if "sellingPrice" in body: product.selling_price = body["sellingPrice"]
-        if "costPrice" in body: product.cost_price = body["costPrice"]
-        product.save()
+            body = request.data or {}
+            with transaction.atomic():
+                for field in ("name", "brand", "status"):
+                    if field in body:
+                        val = body[field]
+                        setattr(product, field, str(val).strip() if val is not None else None)
 
-        # Update metadata if present
-        if "shortDescription" in body or "highlights" in body:
-            d, _ = ProductDescription.objects.get_or_create(product=product)
-            if "shortDescription" in body: d.short_description = body["shortDescription"]
-            if "highlights" in body: d.highlights = body["highlights"]
-            if "specifications" in body: d.specifications = body["specifications"]
-            d.save()
+                if "slug" in body:
+                    product.slug = str(body["slug"]).strip() if body["slug"] else slugify(product.name)
 
-        if "stockQuantity" in body or "sku" in body:
-            inv, _ = ProductInventory.objects.get_or_create(product=product)
-            if "sku" in body: inv.sku = body["sku"]
-            if "stockQuantity" in body: inv.stock_quantity = int(body["stockQuantity"])
-            inv.save()
+                if "pricingMode" in body or "pricing_mode" in body:
+                    product.pricing_mode = str(body.get("pricingMode") or body.get("pricing_mode") or "same_price").strip()
 
-        invalidate_product_cache(product.id)
-        return Response({"success": True, "message": "Product updated successfully.", "data": {"id": product.id}}, status=status.HTTP_200_OK)
+                if "videoUrl" in body or "productVideoUrl" in body:
+                    val = body.get("videoUrl") or body.get("productVideoUrl")
+                    product.video_url = str(val).strip() if val else None
+
+                if "categoryId" in body:
+                    product.category_id = parse_category_id(body["categoryId"])
+
+                if "isVariableProduct" in body or "isVariable" in body:
+                    product.is_variable = bool(body.get("isVariableProduct") if "isVariableProduct" in body else body.get("isVariable"))
+
+                if "mrp" in body:
+                    product.mrp = parse_decimal(body["mrp"])
+
+                if "sellingPrice" in body or "price" in body:
+                    p_val = body.get("sellingPrice") if "sellingPrice" in body else body.get("price")
+                    product.selling_price = parse_decimal(p_val)
+
+                if "costPrice" in body:
+                    product.cost_price = parse_decimal(body["costPrice"])
+
+                product.save()
+
+                # Update metadata
+                save_product_metadata(product, body)
+
+                # Update variants
+                if "variants" in body and isinstance(body["variants"], list):
+                    sync_product_variants(product, body["variants"])
+                elif not product.is_variable:
+                    existing_v = ProductVariant.objects.filter(product=product).first()
+                    if existing_v:
+                        if "sellingPrice" in body or "price" in body:
+                            p_val = body.get("sellingPrice") if "sellingPrice" in body else body.get("price")
+                            existing_v.price = parse_decimal(p_val, default=existing_v.price)
+                        if "mrp" in body:
+                            existing_v.mrp = parse_decimal(body.get("mrp"), default=existing_v.mrp)
+                        if "stock" in body or "stockQuantity" in body:
+                            s_val = body.get("stock") if "stock" in body else body.get("stockQuantity")
+                            existing_v.stock = parse_int(s_val, default=existing_v.stock)
+                        existing_v.save()
+                        if "image" in body and body["image"]:
+                            VariantImage.objects.filter(variant=existing_v).delete()
+                            VariantImage.objects.create(variant=existing_v, image_url=str(body["image"]).strip(), sort_order=0)
+                    elif "price" in body or "stock" in body or "image" in body:
+                        pv = ProductVariant.objects.create(
+                            product=product,
+                            price=product.selling_price or 0.0,
+                            mrp=product.mrp or 0.0,
+                            stock=parse_int(body.get("stock") or body.get("stockQuantity"), default=0),
+                            sort_order=0
+                        )
+                        if body.get("image"):
+                            VariantImage.objects.create(variant=pv, image_url=str(body["image"]).strip(), sort_order=0)
+
+            invalidate_product_cache(product.id)
+            invalidate_catalog_cache()
+
+            variants_map = fetch_variants_by_product_ids([product.id])
+            meta_map = fetch_product_metadata_map([product.id])
+            data = to_api_product(product, variants_map.get(product.id), meta_map.get(product.id))
+
+            return Response({
+                "success": True,
+                "message": "Product updated successfully.",
+                "data": data
+            }, status=status.HTTP_200_OK)
+        except Exception as e:
+            logger.exception("AdminProductDetailView.put error: %s", e)
+            return Response({"success": False, "message": f"Failed to update product: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     def delete(self, request, pk):
         product = Product.objects.filter(id=pk).first()
@@ -172,7 +501,9 @@ class AdminProductDetailView(APIView):
         pid = product.id
         product.delete()
         invalidate_product_cache(pid)
+        invalidate_catalog_cache()
         return Response({"success": True, "message": "Product deleted successfully."}, status=status.HTTP_200_OK)
+
 
 class AdminProductBulkDeleteView(APIView):
     permission_classes = [IsAdminUserStrict]
@@ -185,12 +516,14 @@ class AdminProductBulkDeleteView(APIView):
         invalidate_catalog_cache()
         return Response({"success": True, "message": f"{len(ids)} products deleted."}, status=status.HTTP_200_OK)
 
+
 class AdminProductSeedCatalogView(APIView):
     permission_classes = [IsAdminUserStrict]
 
     def post(self, request):
         invalidate_catalog_cache()
         return Response({"success": True, "message": "Catalog seeded."}, status=status.HTTP_200_OK)
+
 
 class AdminVariantListView(APIView):
     permission_classes = [IsAdminUserStrict]
@@ -200,43 +533,40 @@ class AdminVariantListView(APIView):
         return Response({"success": True, "data": v_map.get(int(product_id), [])}, status=status.HTTP_200_OK)
 
     def post(self, request, product_id):
+        product = Product.objects.filter(id=product_id).first()
+        if not product:
+            return Response({"success": False, "message": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
         body = request.data or {}
         v = ProductVariant.objects.create(
             product_id=product_id,
-            price=body.get("price", 0),
-            mrp=body.get("mrp", 0),
-            stock=body.get("stock", 0),
-            sort_order=body.get("sortOrder", 0)
+            price=parse_decimal(body.get("price"), default=product.selling_price or 0.0),
+            mrp=parse_decimal(body.get("mrp"), default=product.mrp or 0.0),
+            stock=parse_int(body.get("stock"), default=0),
+            sort_order=parse_int(body.get("sortOrder"), default=0)
         )
         for img in body.get("images", []):
-            VariantImage.objects.create(variant=v, image_url=img)
+            if img and str(img).strip():
+                VariantImage.objects.create(variant=v, image_url=str(img).strip())
         for sz in body.get("sizes", []):
-            VariantSize.objects.create(variant=v, size_name=sz.get("sizeName") or sz.get("name"), stock=sz.get("stock", 0))
+            s_name = str(sz.get("sizeName") or sz.get("name") or sz.get("size") or "").strip()
+            if s_name:
+                VariantSize.objects.create(variant=v, size_name=s_name, stock=parse_int(sz.get("stock"), default=0))
 
         invalidate_product_cache(int(product_id))
         return Response({"success": True, "message": "Variant created.", "data": {"id": v.id}}, status=status.HTTP_201_CREATED)
 
     def put(self, request, product_id):
-        # Replace all variants
-        ProductVariant.objects.filter(product_id=product_id).delete()
-        variants_in = request.data if isinstance(request.data, list) else (request.data.get("variants") or [])
-        created = []
-        for v in variants_in:
-            pv = ProductVariant.objects.create(
-                product_id=product_id,
-                price=v.get("price", 0),
-                mrp=v.get("mrp", 0),
-                stock=v.get("stock", 0),
-                sort_order=v.get("sortOrder", 0)
-            )
-            for img in v.get("images", []):
-                VariantImage.objects.create(variant=pv, image_url=img)
-            for sz in v.get("sizes", []):
-                VariantSize.objects.create(variant=pv, size_name=sz.get("sizeName") or sz.get("name"), stock=sz.get("stock", 0))
-            created.append(pv.id)
+        product = Product.objects.filter(id=product_id).first()
+        if not product:
+            return Response({"success": False, "message": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        variants_in = request.data if isinstance(request.data, list) else (request.data.get("variants") or [])
+        sync_product_variants(product, variants_in)
         invalidate_product_cache(int(product_id))
-        return Response({"success": True, "message": "Variants replaced successfully.", "data": created}, status=status.HTTP_200_OK)
+
+        v_map = fetch_variants_by_product_ids([product_id])
+        return Response({"success": True, "message": "Variants replaced successfully.", "data": v_map.get(int(product_id), [])}, status=status.HTTP_200_OK)
+
 
 class AdminVariantDetailView(APIView):
     permission_classes = [IsAdminUserStrict]
@@ -246,16 +576,21 @@ class AdminVariantDetailView(APIView):
         if not v:
             return Response({"success": False, "message": "Variant not found."}, status=status.HTTP_404_NOT_FOUND)
         body = request.data or {}
-        if "price" in body: v.price = body["price"]
-        if "mrp" in body: v.mrp = body["mrp"]
-        if "stock" in body: v.stock = body["stock"]
-        if "sortOrder" in body: v.sort_order = body["sortOrder"]
+        if "price" in body:
+            v.price = parse_decimal(body["price"], default=v.price)
+        if "mrp" in body:
+            v.mrp = parse_decimal(body["mrp"], default=v.mrp)
+        if "stock" in body:
+            v.stock = parse_int(body["stock"], default=v.stock)
+        if "sortOrder" in body:
+            v.sort_order = parse_int(body["sortOrder"], default=v.sort_order)
         v.save()
 
         if "images" in body:
             VariantImage.objects.filter(variant=v).delete()
             for img in body["images"]:
-                VariantImage.objects.create(variant=v, image_url=img)
+                if img and str(img).strip():
+                    VariantImage.objects.create(variant=v, image_url=str(img).strip())
 
         invalidate_product_cache(int(product_id))
         return Response({"success": True, "message": "Variant updated."}, status=status.HTTP_200_OK)
@@ -264,7 +599,13 @@ class AdminVariantDetailView(APIView):
         v = ProductVariant.objects.filter(id=variant_id, product_id=product_id).first()
         if not v:
             return Response({"success": False, "message": "Variant not found."}, status=status.HTTP_404_NOT_FOUND)
+        has_orders = OrderItem.objects.filter(variant=v).exists()
+        if has_orders:
+            v.stock = 0
+            v.save()
+            invalidate_product_cache(int(product_id))
+            return Response({"success": True, "message": "Variant archived (referenced by existing orders)."}, status=status.HTTP_200_OK)
+
         v.delete()
         invalidate_product_cache(int(product_id))
         return Response({"success": True, "message": "Variant deleted."}, status=status.HTTP_200_OK)
-

@@ -18,6 +18,9 @@ from utils.jwt_utils import (
 )
 from utils.refresh_token import (
     COOKIE_NAME,
+    CUSTOMER_COOKIE_NAME,
+    ADMIN_COOKIE_NAME,
+    get_cookie_name,
     create_refresh_session,
     set_refresh_cookie,
     clear_refresh_cookie,
@@ -25,6 +28,19 @@ from utils.refresh_token import (
     revoke_session_by_token,
     revoke_all_user_sessions,
 )
+
+def is_admin_request(request) -> bool:
+    client_hdr = request.headers.get("x-app-client", "").strip().lower()
+    if not client_hdr:
+        client_hdr = request.META.get("HTTP_X_APP_CLIENT", "").strip().lower()
+    if client_hdr == "admin":
+        return True
+    data = getattr(request, "data", {})
+    if isinstance(data, dict) and str(data.get("appClient", "")).strip().lower() == "admin":
+        return True
+    if str(request.query_params.get("client", "")).strip().lower() == "admin":
+        return True
+    return False
 from utils.otp_utils import (
     store_otp,
     verify_otp,
@@ -261,7 +277,7 @@ class LoginVerifyOtpView(APIView):
             }
         }, status=status.HTTP_200_OK)
 
-        set_refresh_cookie(res, session_info["raw_token"])
+        set_refresh_cookie(res, session_info["raw_token"], is_admin=is_admin_request(request))
         return res
 
 @method_decorator(ratelimit(key='ip', rate='5/m', method='POST', block=True), name='post')
@@ -357,7 +373,7 @@ class LoginVerifyEmailView(APIView):
             }
         }, status=status.HTTP_200_OK)
 
-        set_refresh_cookie(res, session_info["raw_token"])
+        set_refresh_cookie(res, session_info["raw_token"], is_admin=is_admin_request(request))
         return res
 
 @method_decorator(ratelimit(key='ip', rate='5/m', method='POST', block=True), name='post')
@@ -440,7 +456,28 @@ class RefreshTokenView(APIView):
                 "message": "Invalid request: Refresh tokens are accepted exclusively via secure HttpOnly cookie."
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        raw_token = request.COOKIES.get(COOKIE_NAME)
+        is_admin_req = is_admin_request(request)
+        target_is_admin = is_admin_req
+        raw_token = None
+
+        if is_admin_req:
+            # Dedicated admin session requested
+            raw_token = request.COOKIES.get(ADMIN_COOKIE_NAME)
+            # If no dedicated admin cookie, check if an admin/superadmin customer session exists (seamless auto-login)
+            if not raw_token:
+                candidate_token = request.COOKIES.get(CUSTOMER_COOKIE_NAME)
+                if candidate_token:
+                    cand_res = rotate_refresh_token(candidate_token, ip=get_client_ip(request), user_agent=request.META.get("HTTP_USER_AGENT"))
+                    if cand_res.get("success"):
+                        cand_user = cand_res["user"]
+                        is_cand_admin = AdminUser.objects.filter(user_id=cand_user.id).exists() or cand_user.role in ("admin", "super_admin")
+                        if is_cand_admin:
+                            # Auto-bootstrap dedicated admin session so subsequent actions/logouts are independent
+                            new_admin_session = create_refresh_session(cand_user.id, ip=get_client_ip(request), user_agent=request.META.get("HTTP_USER_AGENT"))
+                            raw_token = new_admin_session["raw_token"]
+        else:
+            raw_token = request.COOKIES.get(CUSTOMER_COOKIE_NAME)
+
         if not raw_token:
             return Response({
                 "success": False,
@@ -457,7 +494,7 @@ class RefreshTokenView(APIView):
                 "code": result.get("reason"),
                 "message": "Security alert: Compromised session detected. All sessions terminated." if result.get("reason") == "REPLAY_ATTACK_DETECTED" else "Session expired or invalid. Please log in again."
             }, status=status.HTTP_401_UNAUTHORIZED)
-            clear_refresh_cookie(res)
+            clear_refresh_cookie(res, is_admin=target_is_admin)
             return res
 
         user = result["user"]
@@ -465,6 +502,16 @@ class RefreshTokenView(APIView):
         is_admin = bool(admin_user)
         is_super = bool((admin_user and admin_user.is_super_admin) or user.role == "super_admin")
         resolved_role = "super_admin" if is_super else ("admin" if is_admin else (user.role or "customer"))
+
+        # If admin client requested refresh but user is not admin, deny and clear
+        if target_is_admin and not (is_admin or is_super):
+            res = Response({
+                "success": False,
+                "code": "FORBIDDEN",
+                "message": "Access denied: Account does not have administrative privileges."
+            }, status=status.HTTP_403_FORBIDDEN)
+            clear_refresh_cookie(res, is_admin=True)
+            return res
 
         user.is_admin_flag = is_admin
         user.role = resolved_role
@@ -496,12 +543,12 @@ class RefreshTokenView(APIView):
                     "access_token": access_token,
                     "refresh_token": "",
                 },
-                "isAdmin": is_admin,
+                "isAdmin": is_admin or is_super,
             }
         }, status=status.HTTP_200_OK)
 
         if not result.get("grace_window") and result.get("new_token"):
-            set_refresh_cookie(res, result["new_token"])
+            set_refresh_cookie(res, result["new_token"], is_admin=target_is_admin)
 
         return res
 
@@ -509,16 +556,27 @@ class LogoutView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
-        raw_token = request.COOKIES.get(COOKIE_NAME)
-        if raw_token:
-            revoke_session_by_token(raw_token)
-
-        res = Response({
-            "success": True,
-            "message": "Logged out successfully. Session revoked."
-        }, status=status.HTTP_200_OK)
-        clear_refresh_cookie(res)
-        return res
+        is_admin_req = is_admin_request(request)
+        if is_admin_req:
+            raw_token = request.COOKIES.get(ADMIN_COOKIE_NAME)
+            if raw_token:
+                revoke_session_by_token(raw_token)
+            res = Response({
+                "success": True,
+                "message": "Admin logged out successfully. Session revoked."
+            }, status=status.HTTP_200_OK)
+            clear_refresh_cookie(res, is_admin=True)
+            return res
+        else:
+            raw_token = request.COOKIES.get(CUSTOMER_COOKIE_NAME)
+            if raw_token:
+                revoke_session_by_token(raw_token)
+            res = Response({
+                "success": True,
+                "message": "Logged out successfully. Session revoked."
+            }, status=status.HTTP_200_OK)
+            clear_refresh_cookie(res, is_admin=False)
+            return res
 
 @method_decorator(ratelimit(key='ip', rate='10/m', method='GET', block=True), name='get')
 class CheckAdminView(APIView):

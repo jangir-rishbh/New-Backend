@@ -24,32 +24,37 @@ class UniversalListField(models.JSONField):
 
     def from_db_value(self, value, expression, connection):
         if value is None:
+            return []
+        if isinstance(value, list):
             return value
-        if isinstance(value, (list, dict)):
-            return value
+        if isinstance(value, (tuple, set)):
+            return list(value)
         if isinstance(value, str):
             val_trimmed = value.strip()
-            # Handle PostgreSQL curly brace array formatting '{item1,item2}' if fetched raw
+            if not val_trimmed or val_trimmed == "[]":
+                return []
             if val_trimmed.startswith("{") and val_trimmed.endswith("}"):
                 inner = val_trimmed[1:-1].strip()
                 if not inner:
                     return []
-                return [item.strip().strip('"') for item in inner.split(",")]
-            try:
-                return json.loads(value, cls=self.decoder)
-            except Exception:
-                return [value] if value else []
-        return value
+                return [item.strip().strip('"') for item in inner.split(",") if item.strip()]
+            if val_trimmed.startswith("[") and val_trimmed.endswith("]"):
+                try:
+                    parsed = json.loads(val_trimmed, cls=self.decoder)
+                    if isinstance(parsed, list):
+                        return parsed
+                except Exception:
+                    pass
+            return [val_trimmed]
+        return [value]
 
     def to_python(self, value):
-        if isinstance(value, (list, dict)) or value is None:
-            return value
-        if isinstance(value, str):
-            try:
-                return json.loads(value, cls=self.decoder)
-            except Exception:
-                return [value]
-        return value
+        return self.from_db_value(value, None, None)
+
+    def get_db_converters(self, connection):
+        converters = super().get_db_converters(connection)
+        converters.append(self.from_db_value)
+        return converters
 
     def get_prep_value(self, value):
         if value is None:
@@ -60,4 +65,3 @@ class UniversalListField(models.JSONField):
         if isinstance(value, list):
             return value
         return super().get_prep_value(value)
-

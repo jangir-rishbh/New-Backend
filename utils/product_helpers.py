@@ -1,9 +1,88 @@
 import math
+import json
+import csv
+import io
 from db.models import (
     Product, ProductVariant, VariantSize, VariantImage,
     ProductDescription, ProductInventory, ProductPolicy,
     ProductShipping, ProductTax, ProductSeo, ProductFilter
 )
+
+def to_list(val):
+    """
+    Defensively converts any value (list, tuple, JSON string, Postgres array literal, CSV string)
+    into a clean Python list of strings.
+    """
+    if val is None:
+        return []
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if x is not None and str(x).strip()]
+    if isinstance(val, (tuple, set)):
+        return [str(x).strip() for x in val if x is not None and str(x).strip()]
+    if isinstance(val, str):
+        v = val.strip()
+        if not v or v == "[]" or v == "{}":
+            return []
+        if v.startswith("[") and v.endswith("]"):
+            try:
+                parsed = json.loads(v)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if x is not None and str(x).strip()]
+            except Exception:
+                pass
+        if v.startswith("{") and v.endswith("}"):
+            inner = v[1:-1].strip()
+            if not inner:
+                return []
+            try:
+                reader = csv.reader(io.StringIO(inner))
+                for row in reader:
+                    return [r.strip().strip('"').strip("'") for r in row if r.strip()]
+            except Exception:
+                return [x.strip().strip('"').strip("'") for x in inner.split(",") if x.strip()]
+        if "," in v:
+            return [x.strip() for x in v.split(",") if x.strip()]
+        return [v]
+    return [str(val).strip()] if str(val).strip() else []
+
+def to_spec_list(val):
+    """
+    Defensively converts specifications into a list of dicts: [{'key': ..., 'value': ...}]
+    """
+    if not val:
+        return []
+    raw = val
+    if isinstance(val, str):
+        v = val.strip()
+        if not v or v == "[]":
+            return []
+        if v.startswith("[") and v.endswith("]"):
+            try:
+                raw = json.loads(v)
+            except Exception:
+                raw = []
+        else:
+            raw = [v]
+    if not isinstance(raw, list):
+        if isinstance(raw, dict):
+            raw = [raw]
+        else:
+            return []
+
+    res = []
+    for item in raw:
+        if isinstance(item, dict):
+            k = item.get("key") or item.get("name") or ""
+            v = item.get("value") or ""
+            if k or v:
+                res.append({"key": str(k).strip(), "value": str(v).strip()})
+        elif isinstance(item, str):
+            if ":" in item:
+                parts = item.split(":", 1)
+                res.append({"key": parts[0].strip(), "value": parts[1].strip()})
+            elif item.strip():
+                res.append({"key": item.strip(), "value": ""})
+    return res
 
 def to_api_product(row, variants=None, metadata=None):
     if not row:
@@ -60,6 +139,12 @@ def to_api_product(row, variants=None, metadata=None):
                 v_copy["attributes"] = {}
             formatted_variants.append(v_copy)
 
+    # Clean description lists
+    highlights = to_list(desc_meta.get("highlights")) if desc_meta else []
+    specifications = to_spec_list(desc_meta.get("specifications")) if desc_meta else []
+    wash_care = to_list(desc_meta.get("wash_care")) if desc_meta else []
+    package_contents = to_list(desc_meta.get("package_contents")) if desc_meta else []
+
     res = {
         "id": row.id,
         "name": row.name,
@@ -84,23 +169,51 @@ def to_api_product(row, variants=None, metadata=None):
         "createdAt": row.created_at.isoformat() if hasattr(row.created_at, "isoformat") else str(row.created_at),
         "shortDescription": desc_meta.get("short_description") if desc_meta else None,
         "fullDescription": desc_meta.get("full_description") if desc_meta else (getattr(row, "description", "") or ""),
-        "highlights": desc_meta.get("highlights", []) if desc_meta else [],
-        "specifications": desc_meta.get("specifications", []) if desc_meta else [],
-        "washCare": desc_meta.get("wash_care", []) if desc_meta else [],
-        "packageContents": desc_meta.get("package_contents", []) if desc_meta else [],
+        "highlights": highlights,
+        "specifications": specifications,
+        "washCare": wash_care,
+        "packageContents": package_contents,
         "sku": inv_meta.get("sku") if inv_meta else None,
     }
 
     if formatted_variants is not None:
         res["variants"] = formatted_variants
 
-    if inv_meta: res["inventory"] = inv_meta
-    if desc_meta: res["descriptionDetails"] = desc_meta
-    if pol_meta: res["policies"] = pol_meta
-    if ship_meta: res["shipping"] = ship_meta
-    if tax_meta: res["tax"] = tax_meta
-    if seo_meta: res["seo"] = seo_meta
-    if filt_meta: res["filters"] = filt_meta
+    if inv_meta:
+        res["inventory"] = inv_meta
+
+    if desc_meta:
+        desc_copy = dict(desc_meta)
+        desc_copy["highlights"] = highlights
+        desc_copy["specifications"] = specifications
+        desc_copy["wash_care"] = wash_care
+        desc_copy["washCare"] = wash_care
+        desc_copy["package_contents"] = package_contents
+        desc_copy["packageContents"] = package_contents
+        res["descriptionDetails"] = desc_copy
+
+    if pol_meta:
+        pol_copy = dict(pol_meta)
+        badges_list = to_list(pol_copy.get("service_badges") or pol_copy.get("serviceBadges"))
+        pol_copy["service_badges"] = badges_list
+        pol_copy["serviceBadges"] = badges_list
+        res["policies"] = pol_copy
+
+    if ship_meta:
+        res["shipping"] = ship_meta
+
+    if tax_meta:
+        res["tax"] = tax_meta
+
+    if seo_meta:
+        seo_copy = dict(seo_meta)
+        seo_copy["keywords"] = to_list(seo_copy.get("keywords"))
+        res["seo"] = seo_copy
+
+    if filt_meta:
+        filt_copy = dict(filt_meta)
+        filt_copy["tags"] = to_list(filt_copy.get("tags"))
+        res["filters"] = filt_copy
 
     return res
 
@@ -133,7 +246,7 @@ def fetch_variants_by_product_ids(product_ids):
                     if var_name and val_label:
                         attrs_by_variant.setdefault(p.variant_id, {})[var_name] = val_label
         except Exception as err:
-            print(f"[Warning fetching variant attributes]: {err}")
+            pass
 
     res_map = {}
     for v in variants:
@@ -156,7 +269,6 @@ def fetch_variants_by_product_ids(product_ids):
 
     return res_map
 
-
 def fetch_product_metadata_map(product_ids):
     descriptions = {d.product_id: d for d in ProductDescription.objects.filter(product_id__in=product_ids)}
     inventories = {i.product_id: i for i in ProductInventory.objects.filter(product_id__in=product_ids)}
@@ -173,11 +285,11 @@ def fetch_product_metadata_map(product_ids):
         if d:
             meta["description"] = {
                 "short_description": d.short_description,
-                "highlights": d.highlights or [],
+                "highlights": to_list(d.highlights),
                 "full_description": d.full_description,
-                "wash_care": d.wash_care or [],
-                "package_contents": d.package_contents or [],
-                "specifications": d.specifications or [],
+                "wash_care": to_list(d.wash_care),
+                "package_contents": to_list(d.package_contents),
+                "specifications": to_spec_list(d.specifications),
             }
         i = inventories.get(pid)
         if i:
@@ -190,10 +302,12 @@ def fetch_product_metadata_map(product_ids):
             }
         p = policies.get(pid)
         if p:
+            badges_list = to_list(p.service_badges)
             meta["policies"] = {
                 "return_policy": p.return_policy,
                 "warranty_period": p.warranty_period,
-                "service_badges": p.service_badges or [],
+                "service_badges": badges_list,
+                "serviceBadges": badges_list,
             }
         s = shipping.get(pid)
         if s:
@@ -220,12 +334,12 @@ def fetch_product_metadata_map(product_ids):
                 "meta_title": se.meta_title,
                 "meta_description": se.meta_description,
                 "canonical_url": se.canonical_url,
-                "keywords": se.keywords or [],
+                "keywords": to_list(se.keywords),
             }
         f = filters.get(pid)
         if f:
             meta["filters"] = {
-                "tags": f.tags or [],
+                "tags": to_list(f.tags),
                 "fabric": f.fabric,
                 "pattern": f.pattern,
                 "sleeve": f.sleeve,
@@ -344,6 +458,3 @@ def to_listing_api_product(row, variants=None, default_stock=0):
         "createdAt": row.created_at.isoformat() if hasattr(row.created_at, "isoformat") else str(row.created_at),
         "variants": formatted_variants,
     }
-
-    return res_map
-

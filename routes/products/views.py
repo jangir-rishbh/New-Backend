@@ -7,7 +7,10 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny
 from django.db.models import Q
 
-from db.models import Product, ProductInventory
+import logging
+from db.models import Product, ProductInventory, Category
+
+logger = logging.getLogger(__name__)
 from config.product_cache import (
     KEYS,
     get_catalog_version,
@@ -36,6 +39,17 @@ def normalize_listing_query(query_params):
     if len(joined) <= 64 and joined.replace("=", "").replace("&", "").replace("-", "").replace("_", "").isalnum():
         return joined
     return hashlib.md5(joined.encode("utf-8")).hexdigest()
+
+def get_category_and_descendant_ids(cat_id):
+    ids = [cat_id]
+    to_check = [cat_id]
+    while to_check:
+        child_ids = list(Category.objects.filter(parent_id__in=to_check).values_list("id", flat=True))
+        if not child_ids:
+            break
+        ids.extend(child_ids)
+        to_check = child_ids
+    return ids
 
 class ProductListView(APIView):
     permission_classes = [AllowAny]
@@ -98,9 +112,10 @@ class ProductListView(APIView):
         # 2. Cache miss -> query DB
         qs = Product.objects.all()
 
-        # Category filter
+        # Category filter (including child subcategories)
         if category_id is not None:
-            qs = qs.filter(category_id=category_id)
+            target_cat_ids = get_category_and_descendant_ids(category_id)
+            qs = qs.filter(category_id__in=target_cat_ids)
 
         # Search filter
         if search_query:
