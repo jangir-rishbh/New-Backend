@@ -1,14 +1,14 @@
 import json
-from django.db import models, connection
+from django.db import models
 
-class UniversalListField(models.JSONField):
+class UniversalListField(models.Field):
     """
-    Dual-database list field that works seamlessly on BOTH PostgreSQL (native ARRAY or JSONB)
+    Dual-database list field that works seamlessly on BOTH PostgreSQL (native ARRAY text[])
     and SQLite (JSON string in TEXT).
 
-    - On PostgreSQL: psycopg2 deserializes native arrays to Python lists; from_db_value safely preserves them.
-    - On SQLite: values are stored as JSON strings; from_db_value deserializes them into Python lists.
-    - Accepts `base_field` argument so it is a drop-in replacement for django.contrib.postgres.fields.ArrayField.
+    - On PostgreSQL: psycopg2 adapts Python lists directly to PostgreSQL text[] arrays without jsonb casting.
+    - On SQLite: values are stored as JSON strings in TEXT and deserialized to Python lists.
+    - Drop-in replacement for django.contrib.postgres.fields.ArrayField.
     """
     def __init__(self, base_field=None, **kwargs):
         self.base_field = base_field
@@ -21,6 +21,11 @@ class UniversalListField(models.JSONField):
         if self.base_field is not None:
             kwargs["base_field"] = self.base_field
         return name, path, args, kwargs
+
+    def db_type(self, connection):
+        if getattr(connection, "vendor", "") == "postgresql":
+            return "text[]"
+        return "text"
 
     def from_db_value(self, value, expression, connection):
         if value is None:
@@ -40,7 +45,7 @@ class UniversalListField(models.JSONField):
                 return [item.strip().strip('"') for item in inner.split(",") if item.strip()]
             if val_trimmed.startswith("[") and val_trimmed.endswith("]"):
                 try:
-                    parsed = json.loads(val_trimmed, cls=self.decoder)
+                    parsed = json.loads(val_trimmed)
                     if isinstance(parsed, list):
                         return parsed
                 except Exception:
@@ -59,9 +64,24 @@ class UniversalListField(models.JSONField):
     def get_prep_value(self, value):
         if value is None:
             return None
+        if isinstance(value, (list, tuple, set)):
+            return list(value)
+        return self.to_python(value)
+
+    def get_db_prep_value(self, value, connection, prepared=False):
+        if not prepared:
+            value = self.get_prep_value(value)
+        if value is None:
+            return None
         connection_vendor = getattr(connection, "vendor", "")
         if connection_vendor == "sqlite":
-            return json.dumps(value, cls=self.encoder)
-        if isinstance(value, list):
-            return value
-        return super().get_prep_value(value)
+            if isinstance(value, (list, tuple, set)):
+                return json.dumps(list(value))
+            return json.dumps(value) if not isinstance(value, str) else value
+        # PostgreSQL: return pure list for psycopg2 to adapt to text[]
+        if isinstance(value, (list, tuple, set)):
+            return list(value)
+        return value
+
+    def get_db_prep_save(self, value, connection):
+        return self.get_db_prep_value(value, connection)
