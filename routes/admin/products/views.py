@@ -97,9 +97,19 @@ def save_product_metadata(product, body):
     stock_status = body.get("stockStatus") or inv_in.get("stockStatus") or inv_in.get("stock_status")
 
     if sku is not None or stock_qty is not None or low_stock is not None or stock_status is not None:
-        inv, _ = ProductInventory.objects.get_or_create(product=product)
+        clean_sku = str(sku).strip() if (sku and str(sku).strip()) else None
+        inv, _ = ProductInventory.objects.get_or_create(
+            product=product,
+            defaults={
+                "sku": clean_sku,
+                "manage_stock": bool(manage_stock) if manage_stock is not None else True,
+                "stock_quantity": parse_int(stock_qty, default=0),
+                "low_stock_threshold": parse_int(low_stock, default=5),
+                "stock_status": str(stock_status).strip() if stock_status else "in_stock",
+            }
+        )
         if sku is not None:
-            inv.sku = str(sku).strip() or None
+            inv.sku = clean_sku
         if manage_stock is not None:
             inv.manage_stock = bool(manage_stock)
         if stock_qty is not None:
