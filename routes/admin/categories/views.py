@@ -4,7 +4,7 @@ from rest_framework import status
 from middlewares.require_admin import IsAdminUserStrict
 from db.models import Category
 from utils.slugify_utils import slugify
-from config.product_cache import invalidate_catalog_cache
+from config.product_cache import invalidate_catalog_cache, invalidate_categories_cache
 
 class AdminCategoryListView(APIView):
     permission_classes = [IsAdminUserStrict]
@@ -32,6 +32,7 @@ class AdminCategoryListView(APIView):
             show_on_home=bool(body.get("showOnHome", False)),
             is_active=bool(body.get("isActive", True))
         )
+        invalidate_categories_cache()
         invalidate_catalog_cache()
         return Response({"success": True, "data": {"id": c.id, "name": c.name, "slug": c.slug}}, status=status.HTTP_201_CREATED)
 
@@ -58,6 +59,7 @@ class AdminCategoryDetailView(APIView):
         if "showOnHome" in body: c.show_on_home = bool(body["showOnHome"])
         if "isActive" in body: c.is_active = bool(body["isActive"])
         c.save()
+        invalidate_categories_cache()
         invalidate_catalog_cache()
         return Response({"success": True, "message": "Category updated."}, status=status.HTTP_200_OK)
 
@@ -66,6 +68,7 @@ class AdminCategoryDetailView(APIView):
         if not c:
             return Response({"success": False, "message": "Category not found."}, status=status.HTTP_404_NOT_FOUND)
         c.delete()
+        invalidate_categories_cache()
         invalidate_catalog_cache()
         return Response({"success": True, "message": "Category deleted."}, status=status.HTTP_200_OK)
 

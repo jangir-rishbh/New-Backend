@@ -32,6 +32,10 @@ class KEYS:
     def listing(version, query_hash): return f"{ENV_PREFIX}:storefront:listing:v{version}:{query_hash}"
     @staticmethod
     def category(version, category_id): return f"{ENV_PREFIX}:storefront:category:v{version}:{category_id}"
+    @staticmethod
+    def categoriesTree(version): return f"{ENV_PREFIX}:storefront:categories:tree:v{version}"
+    @staticmethod
+    def homepage(version): return f"{ENV_PREFIX}:storefront:homepage:v{version}"
     settings = f"{ENV_PREFIX}:storefront:settings:ttl"
     metrics = f"{ENV_PREFIX}:storefront:metrics"
     lastInvalidated = f"{ENV_PREFIX}:storefront:last_invalidated_at"
@@ -256,14 +260,24 @@ def set_cache(key: str, data, ttl: int = 60):
         print(f"[Cache SET Error for {key}]: {err}")
         return False
 
-def _notify_frontend_revalidation():
+def _notify_frontend_revalidation(tag="products", path=None):
     def _ping():
-        for port in (3000,):
+        urls = []
+        env_url = os.getenv("STOREFRONT_REVALIDATE_URL", "").strip()
+        if env_url:
+            urls.append(env_url)
+        urls.append("http://127.0.0.1:3000/api/revalidate")
+        secret = os.getenv("STOREFRONT_REVALIDATE_SECRET", "mb-secret-revalidate-token")
+
+        payload_dict = {"secret": secret, "tag": tag}
+        if path:
+            payload_dict["path"] = path
+        payload = json.dumps(payload_dict).encode("utf-8")
+
+        for u in set(urls):
             try:
                 import urllib.request
-                url = f"http://127.0.0.1:{port}/api/revalidate"
-                payload = json.dumps({"secret": "mb-secret-revalidate-token", "tag": "products"}).encode("utf-8")
-                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+                req = urllib.request.Request(u, data=payload, headers={"Content-Type": "application/json"})
                 with urllib.request.urlopen(req, timeout=1.5):
                     pass
             except Exception:
@@ -299,7 +313,8 @@ def invalidate_catalog_cache():
         return {"success": False, "error": str(err)}
 
 def invalidate_product_cache(product_id: int):
-    _notify_frontend_revalidation()
+    _notify_frontend_revalidation(tag=f"product-{product_id}", path=f"/product/{product_id}")
+    _notify_frontend_revalidation(tag="products", path="/")
     try:
         key = KEYS.productDetail(product_id)
         redis_client.delete(key)
@@ -320,3 +335,65 @@ def invalidate_product_cache(product_id: int):
     except Exception as err:
         return {"success": False, "error": str(err)}
 
+def invalidate_categories_cache():
+    _notify_frontend_revalidation(tag="categories", path="/")
+    try:
+        try:
+            redis_client.incrby(KEYS.catalogVersion, 1)
+        except Exception:
+            pass
+        now_iso = datetime.now(timezone.utc).isoformat()
+        record_metric("invalidations")
+        record_cache_activity(
+            event_type="INVALIDATE_CATEGORIES",
+            endpoint="/api/admin/cache/clear-categories",
+            status="success",
+            details="Categories taxonomy cache cleared (catalog version bumped)."
+        )
+        return {"success": True, "timestamp": now_iso}
+    except Exception as err:
+        return {"success": False, "error": str(err)}
+
+def invalidate_homepage_cache():
+    _notify_frontend_revalidation(tag="products", path="/")
+    try:
+        try:
+            redis_client.incrby(KEYS.catalogVersion, 1)
+        except Exception:
+            pass
+        now_iso = datetime.now(timezone.utc).isoformat()
+        record_metric("invalidations")
+        record_cache_activity(
+            event_type="INVALIDATE_HOMEPAGE",
+            endpoint="/api/admin/cache/clear-homepage",
+            status="success",
+            details="Homepage showcase cache cleared."
+        )
+        return {"success": True, "timestamp": now_iso}
+    except Exception as err:
+        return {"success": False, "error": str(err)}
+
+def get_cache_key_stats():
+    try:
+        prefix = f"{ENV_PREFIX}:storefront:"
+        raw_keys = redis_client.keys(f"{prefix}*") or []
+        counts = {
+            "total": len(raw_keys),
+            "products": 0,
+            "listings": 0,
+            "categories": 0,
+            "system": 0,
+        }
+        for k in raw_keys:
+            k_str = k.decode("utf-8") if isinstance(k, bytes) else str(k)
+            if ":product:" in k_str:
+                counts["products"] += 1
+            elif ":listing:" in k_str:
+                counts["listings"] += 1
+            elif ":category:" in k_str or ":categories:" in k_str:
+                counts["categories"] += 1
+            else:
+                counts["system"] += 1
+        return counts
+    except Exception:
+        return {"total": 0, "products": 0, "listings": 0, "categories": 0, "system": 0}

@@ -1,12 +1,14 @@
 import os
 import logging
+from pathlib import Path
 from dotenv import load_dotenv
 from upstash_redis import Redis as UpstashRedis
 
 logger = logging.getLogger(__name__)
 
-# Ensure .env is loaded
-load_dotenv()
+# Ensure .env is loaded reliably from backend root
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(dotenv_path=BASE_DIR / ".env")
 
 class NoopRedisClient:
     """Safe no-op fallback when Redis is unconfigured or unavailable."""

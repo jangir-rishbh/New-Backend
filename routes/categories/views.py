@@ -1,14 +1,42 @@
+import time
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from django.db.models import Count
 from db.models import Category, Product
+from config.product_cache import (
+    KEYS,
+    get_catalog_version,
+    get_cache_settings,
+    get_cache,
+    set_cache,
+    record_cache_activity,
+)
 
 class CategoryTreeListView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
+        t0 = time.time()
+        catalog_version = get_catalog_version()
+        cache_key = KEYS.categoriesTree(catalog_version)
+        settings_cache = get_cache_settings()
+
+        # 1. Try Redis cache first
+        cached = get_cache(cache_key)
+        if cached is not None:
+            elapsed_ms = (time.time() - t0) * 1000
+            record_cache_activity(
+                event_type="HIT",
+                endpoint="/api/categories",
+                response_time_ms=elapsed_ms,
+                status="cached",
+                details="Categories taxonomy tree served from Redis cache."
+            )
+            return Response(cached, status=status.HTTP_200_OK)
+
+        # 2. Cache miss -> query DB
         try:
             all_cats = Category.objects.filter(is_active=True).order_by("sort_order")
 
@@ -49,23 +77,58 @@ class CategoryTreeListView(APIView):
                 r_dict["children"] = children
                 tree.append(r_dict)
 
-            return Response({
+            response_data = {
                 "success": True,
                 "data": tree,
                 "categories": tree,
                 "all": categories,
-            }, status=status.HTTP_200_OK)
+            }
+
+            # 3. Store in Redis
+            ttl = settings_cache.get("categories", 1800)
+            set_cache(cache_key, response_data, ttl=ttl)
+
+            elapsed_ms = (time.time() - t0) * 1000
+            record_cache_activity(
+                event_type="MISS",
+                endpoint="/api/categories",
+                response_time_ms=elapsed_ms,
+                status="computed",
+                details="Categories taxonomy tree computed from DB and cached."
+            )
+
+            return Response(response_data, status=status.HTTP_200_OK)
         except Exception as err:
             return Response({
                 "success": False,
-                "message": f"Failed to fetch categories: {str(err)}"
+                "message": f"Failed to fetch categories: {str(err)}",
+                "data": [],
+                "categories": [],
+                "all": []
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 class CategoryDetailView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, slug):
+        t0 = time.time()
         clean_slug = str(slug).strip().lower()
+        catalog_version = get_catalog_version()
+        cache_key = f"{KEYS.category(catalog_version, clean_slug)}"
+        settings_cache = get_cache_settings()
+
+        cached = get_cache(cache_key)
+        if cached is not None:
+            elapsed_ms = (time.time() - t0) * 1000
+            record_cache_activity(
+                event_type="HIT",
+                endpoint=f"/api/categories/{clean_slug}",
+                response_time_ms=elapsed_ms,
+                status="cached",
+                details=f"Category '{clean_slug}' served from Redis cache."
+            )
+            return Response(cached, status=status.HTTP_200_OK)
+
         cat = Category.objects.filter(slug=clean_slug).first()
         if not cat:
             return Response({"success": False, "message": "Category not found."}, status=status.HTTP_404_NOT_FOUND)
@@ -109,4 +172,17 @@ class CategoryDetailView(APIView):
             "children": children,
         }
 
-        return Response({"success": True, "data": data}, status=status.HTTP_200_OK)
+        response_data = {"success": True, "data": data}
+        ttl = settings_cache.get("categories", 1800)
+        set_cache(cache_key, response_data, ttl=ttl)
+
+        elapsed_ms = (time.time() - t0) * 1000
+        record_cache_activity(
+            event_type="MISS",
+            endpoint=f"/api/categories/{clean_slug}",
+            response_time_ms=elapsed_ms,
+            status="computed",
+            details=f"Category '{clean_slug}' computed from DB and cached."
+        )
+
+        return Response(response_data, status=status.HTTP_200_OK)
