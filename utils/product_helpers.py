@@ -473,3 +473,131 @@ def to_listing_api_product(row, variants=None, default_stock=0, include_cost_pri
         "createdAt": row.created_at.isoformat() if hasattr(row.created_at, "isoformat") else str(row.created_at),
         "variants": formatted_variants,
     }
+
+
+def fetch_admin_lean_products(product_ids):
+    """
+    Ultra-fast batch fetcher for Admin Products Table.
+    Executes ONLY 3 lightweight batch queries:
+    1. ProductVariant (price, mrp, stock, sort_order)
+    2. VariantImage (image_url, sort_order)
+    3. ProductInventory (sku, stock_quantity)
+    Completely bypasses 7 heavy metadata tables:
+    - ProductDescription (HTML, wash care, package contents, size measurements)
+    - ProductPolicy (return policy, warranty, trust badges)
+    - ProductShipping (dimensions, weight)
+    - ProductTax (GST rate, HSN code)
+    - ProductSeo (meta title, keywords, description)
+    - ProductFilter (tags, fabric, fit, neck, season)
+    - VariantValuePivot + VariableValue + Variable (3-table SQL join)
+    """
+    if not product_ids:
+        return {}, {}
+
+    variants = ProductVariant.objects.filter(product_id__in=product_ids).order_by("sort_order")
+    v_ids = [v.id for v in variants]
+
+    images = VariantImage.objects.filter(variant_id__in=v_ids).order_by("sort_order") if v_ids else []
+    images_by_variant = {}
+    for img in images:
+        images_by_variant.setdefault(img.variant_id, []).append(img.image_url)
+
+    variants_map = {}
+    for v in variants:
+        imgs = images_by_variant.get(v.id, [])
+        v_dict = {
+            "id": v.id,
+            "productId": v.product_id,
+            "price": float(v.price),
+            "mrp": float(v.mrp or 0),
+            "stock": v.stock,
+            "sortOrder": v.sort_order,
+            "image": imgs[0] if imgs else None,
+            "images": imgs,
+        }
+        variants_map.setdefault(v.product_id, []).append(v_dict)
+
+    inventories = {i.product_id: i for i in ProductInventory.objects.filter(product_id__in=product_ids)}
+
+    return variants_map, inventories
+
+
+def to_admin_lean_product(row, variants=None, inventory=None, include_cost_price=True):
+    """
+    Ultra-fast, lightweight serializer tailored specifically for the Admin Products Manager table.
+    Provides all columns required by the UI table (Image, Name, SKU, Category, Price, Stock, Status, Variants)
+    with zero JSON parsing overhead and minimal memory footprint.
+    """
+    if not row:
+        return None
+    variant_list = variants if isinstance(variants, list) else []
+
+    row_selling_price = float(row.selling_price) if row.selling_price is not None else None
+    row_mrp = float(row.mrp) if row.mrp is not None else None
+    row_cost_price = float(row.cost_price) if row.cost_price is not None else None
+
+    # Calculate stock and SKU
+    if inventory and inventory.stock_quantity is not None:
+        total_stock = int(inventory.stock_quantity)
+        sku_val = inventory.sku
+    elif variant_list:
+        total_stock = sum(int(v.get("stock") or 0) for v in variant_list)
+        sku_val = None
+    else:
+        total_stock = 0
+        sku_val = None
+
+    if variant_list:
+        base_price = min(float(v.get("price") or 0) for v in variant_list)
+    else:
+        base_price = row_selling_price or 0.0
+
+    primary_image = None
+    for v in variant_list:
+        imgs = v.get("images") or []
+        if imgs and len(imgs) > 0:
+            primary_image = imgs[0]
+            break
+
+    selling_price = row_selling_price if row_selling_price is not None else base_price
+
+    discount = 0
+    if row_mrp and selling_price and row_mrp > selling_price:
+        discount = round(((row_mrp - selling_price) / row_mrp) * 100)
+
+    formatted_variants = []
+    for v in variant_list:
+        v_mrp = float(v.get("mrp") or 0)
+        v_price = float(v.get("price") or 0)
+        v_disc = round(((v_mrp - v_price) / v_mrp) * 100) if (v_mrp and v_price and v_mrp > v_price) else 0
+        v_copy = dict(v)
+        v_copy["discount"] = v_disc
+        v_copy["attributes"] = {}
+        formatted_variants.append(v_copy)
+
+    return {
+        "id": row.id,
+        "name": row.name,
+        "title": row.name,
+        "description": getattr(row, "description", "") or "",
+        "categoryId": row.category_id if hasattr(row, "category_id") else (row.category.id if row.category else None),
+        "price": selling_price,
+        "sellingPrice": selling_price,
+        "mrp": row_mrp,
+        "costPrice": row_cost_price if include_cost_price else None,
+        "pricingMode": row.pricing_mode or "same_price",
+        "discount": discount,
+        "stock": total_stock,
+        "sku": sku_val,
+        "image": primary_image,
+        "rating": float(getattr(row, "rating_cache", 0) or 0),
+        "isNew": bool(row.is_new),
+        "isVariableProduct": bool(row.is_variable),
+        "slug": row.slug,
+        "brand": row.brand,
+        "status": row.status or "active",
+        "catalogStatus": row.status or "active",
+        "videoUrl": row.video_url,
+        "createdAt": row.created_at.isoformat() if hasattr(row.created_at, "isoformat") else str(row.created_at),
+        "variants": formatted_variants,
+    }

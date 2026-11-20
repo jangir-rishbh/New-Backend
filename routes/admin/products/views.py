@@ -14,7 +14,9 @@ from db.models import (
 )
 from utils.product_helpers import (
     to_api_product,
+    to_admin_lean_product,
     fetch_variants_by_product_ids,
+    fetch_admin_lean_products,
     fetch_product_metadata_map,
     to_list,
     to_spec_list,
@@ -23,6 +25,8 @@ from utils.slugify_utils import slugify
 from config.product_cache import (
     invalidate_catalog_cache,
     invalidate_product_cache,
+    get_admin_product_list_cache,
+    set_admin_product_list_cache,
 )
 
 logger = logging.getLogger(__name__)
@@ -316,9 +320,20 @@ class AdminProductListView(APIView):
 
     def get(self, request):
         page = max(1, int(request.query_params.get("page", 1)))
-        limit = max(1, min(100, int(request.query_params.get("limit", 20))))
+        limit_param = request.query_params.get("limit")
+        if limit_param and str(limit_param).strip().lower() in ("all", "0"):
+            limit = 500
+        elif limit_param:
+            limit = max(1, min(500, int(limit_param)))
+        else:
+            limit = 100
         category_id = request.query_params.get("categoryId")
         search = request.query_params.get("search")
+
+        cache_query_hash = f"cat={category_id or 'all'}&page={page}&limit={limit}&s={search or 'none'}"
+        cached = get_admin_product_list_cache(cache_query_hash)
+        if cached is not None:
+            return Response(cached, status=status.HTTP_200_OK)
 
         qs = Product.objects.all().order_by("-id")
         if category_id:
@@ -331,12 +346,11 @@ class AdminProductListView(APIView):
         products = list(qs[start:start+limit])
         product_ids = [p.id for p in products]
 
-        variants_map = fetch_variants_by_product_ids(product_ids) if product_ids else {}
-        meta_map = fetch_product_metadata_map(product_ids) if product_ids else {}
+        variants_map, inv_map = fetch_admin_lean_products(product_ids) if product_ids else ({}, {})
 
-        data_list = [to_api_product(p, variants_map.get(p.id), meta_map.get(p.id), include_cost_price=True) for p in products]
+        data_list = [to_admin_lean_product(p, variants_map.get(p.id), inv_map.get(p.id), include_cost_price=True) for p in products]
 
-        return Response({
+        resp_payload = {
             "success": True,
             "data": data_list,
             "pagination": {
@@ -345,7 +359,9 @@ class AdminProductListView(APIView):
                 "total": total,
                 "totalPages": math.ceil(total / limit) if limit else 1,
             }
-        }, status=status.HTTP_200_OK)
+        }
+        set_admin_product_list_cache(cache_query_hash, resp_payload, ttl=300)
+        return Response(resp_payload, status=status.HTTP_200_OK)
 
     def post(self, request):
         try:

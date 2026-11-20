@@ -36,6 +36,8 @@ class KEYS:
     def categoriesTree(version): return f"{ENV_PREFIX}:storefront:categories:tree:v{version}"
     @staticmethod
     def homepage(version): return f"{ENV_PREFIX}:storefront:homepage:v{version}"
+    @staticmethod
+    def adminProductList(version, query_hash): return f"{ENV_PREFIX}:admin:products:v{version}:{query_hash}"
     settings = f"{ENV_PREFIX}:storefront:settings:ttl"
     metrics = f"{ENV_PREFIX}:storefront:metrics"
     lastInvalidated = f"{ENV_PREFIX}:storefront:last_invalidated_at"
@@ -259,6 +261,16 @@ def set_cache(key: str, data, ttl: int = 60):
     except Exception as err:
         print(f"[Cache SET Error for {key}]: {err}")
         return False
+
+def get_admin_product_list_cache(query_hash: str):
+    v = get_catalog_version()
+    key = KEYS.adminProductList(v, query_hash)
+    return get_cache(key)
+
+def set_admin_product_list_cache(query_hash: str, data, ttl: int = 300):
+    v = get_catalog_version()
+    key = KEYS.adminProductList(v, query_hash)
+    return set_cache(key, data, ttl=ttl)
 
 def _notify_frontend_revalidation(tag="products", path=None):
     def _ping():
