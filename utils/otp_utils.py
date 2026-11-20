@@ -1,7 +1,7 @@
 import random
 import time
 from config.redis_client import redis_client, redis_hset
-from config.email_service import send_email
+from config.email_service import send_email, send_email_async
 
 OTP_EXPIRY_SECONDS = 300  # 5 minutes
 RESEND_COOLDOWN_SECONDS = 30  # 30 seconds
@@ -121,7 +121,7 @@ def verify_otp(email: str, input_otp: str, purpose: str = "generic"):
             return {"valid": False, "reason": "LOCKED_OUT", "message": "Maximum OTP verification attempts exceeded. Please request a new OTP."}
         return {"valid": False, "reason": "INVALID", "remainingAttempts": remaining, "message": f"Invalid OTP. {remaining} attempts remaining."}
 
-def send_otp_email(to_email: str, otp: str, purpose_label: str = "verification"):
+def send_otp_email(to_email: str, otp: str, purpose_label: str = "verification", background: bool = True):
     subject = f"Your Ma Baba Cloth Store {purpose_label.title()} OTP: {otp}"
     html = f"""
     <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 8px;">
@@ -133,5 +133,7 @@ def send_otp_email(to_email: str, otp: str, purpose_label: str = "verification")
         <p style="font-size: 13px; color: #6b7280;">This OTP is valid for 5 minutes. For security reasons, do not share this OTP with anyone.</p>
     </div>
     """
+    if background:
+        return send_email_async(to_email, subject, html, text_body=f"Your OTP is: {otp}")
     return send_email(to_email, subject, html, text_body=f"Your OTP is: {otp}")
 

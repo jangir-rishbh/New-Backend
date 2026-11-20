@@ -84,7 +84,7 @@ def to_spec_list(val):
                 res.append({"key": item.strip(), "value": ""})
     return res
 
-def to_api_product(row, variants=None, metadata=None):
+def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
     if not row:
         return None
     variant_list = variants if isinstance(variants, list) else []
@@ -141,9 +141,21 @@ def to_api_product(row, variants=None, metadata=None):
 
     # Clean description lists
     highlights = to_list(desc_meta.get("highlights")) if desc_meta else []
-    specifications = to_spec_list(desc_meta.get("specifications")) if desc_meta else []
+    raw_specifications = to_spec_list(desc_meta.get("specifications")) if desc_meta else []
     wash_care = to_list(desc_meta.get("wash_care")) if desc_meta else []
     package_contents = to_list(desc_meta.get("package_contents")) if desc_meta else []
+
+    size_measurements = None
+    specifications = []
+    for sp in raw_specifications:
+        if sp.get("key") == "_size_measurements":
+            try:
+                v_str = sp.get("value") or ""
+                size_measurements = json.loads(v_str) if isinstance(v_str, str) else v_str
+            except Exception:
+                size_measurements = None
+        else:
+            specifications.append(sp)
 
     res = {
         "id": row.id,
@@ -154,7 +166,7 @@ def to_api_product(row, variants=None, metadata=None):
         "price": selling_price,
         "sellingPrice": selling_price,
         "mrp": row_mrp,
-        "costPrice": row_cost_price,
+        "costPrice": row_cost_price if include_cost_price else None,
         "pricingMode": row.pricing_mode or "same_price",
         "discount": discount,
         "stock": total_stock,
@@ -175,6 +187,7 @@ def to_api_product(row, variants=None, metadata=None):
         "washCare": wash_care,
         "packageContents": package_contents,
         "sku": inv_meta.get("sku") if inv_meta else None,
+        "sizeMeasurements": size_measurements,
     }
 
     if formatted_variants is not None:
@@ -391,7 +404,7 @@ def fetch_listing_variants_by_product_ids(product_ids):
 
     return res_map
 
-def to_listing_api_product(row, variants=None, default_stock=0):
+def to_listing_api_product(row, variants=None, default_stock=0, include_cost_price=False):
     """
     High-performance, lean serializer for storefront product cards.
     Omits heavy metadata (wash_care, SEO, shipping, tax) to minimize payload and DB overhead.
@@ -444,7 +457,7 @@ def to_listing_api_product(row, variants=None, default_stock=0):
         "price": selling_price,
         "sellingPrice": selling_price,
         "mrp": row_mrp,
-        "costPrice": row_cost_price,
+        "costPrice": row_cost_price if include_cost_price else None,
         "pricingMode": row.pricing_mode or "same_price",
         "discount": discount,
         "stock": total_stock,

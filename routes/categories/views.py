@@ -69,13 +69,31 @@ class CategoryTreeListView(APIView):
                     "product_count": count_map.get(c.id, 0),
                 })
 
+            # Fast lookup map to compute level and breadcrumb path
+            cat_by_id = {c["id"]: c for c in categories}
+            for c in categories:
+                chain = [c["name"]]
+                curr = c
+                lvl = 1
+                while curr.get("parentId") and curr["parentId"] in cat_by_id:
+                    curr = cat_by_id[curr["parentId"]]
+                    chain.append(curr["name"])
+                    lvl += 1
+                c["level"] = lvl
+                c["path"] = " > ".join(reversed(chain))
+
+            # Recursive 3-level tree builder
+            def build_tree_node(cat_item):
+                node = dict(cat_item)
+                kids = [c for c in categories if c["parentId"] == node["id"]]
+                node_children = [build_tree_node(k) for k in kids]
+                node["children"] = node_children
+                sub_products = sum(k.get("totalProducts", k.get("products", 0)) for k in node_children)
+                node["totalProducts"] = node["products"] + sub_products
+                return node
+
             roots = [c for c in categories if c["parentId"] is None]
-            tree = []
-            for r in roots:
-                children = [c for c in categories if c["parentId"] == r["id"]]
-                r_dict = dict(r)
-                r_dict["children"] = children
-                tree.append(r_dict)
+            tree = [build_tree_node(r) for r in roots]
 
             response_data = {
                 "success": True,

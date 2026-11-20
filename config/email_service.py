@@ -2,6 +2,9 @@ import os
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from concurrent.futures import ThreadPoolExecutor
+
+_email_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="email_bg")
 
 def send_email(to_email: str, subject: str, html_body: str, text_body: str = None):
     host = os.getenv("SMTP_HOST", "smtp.mailgun.org")
@@ -33,5 +36,13 @@ def send_email(to_email: str, subject: str, html_body: str, text_body: str = Non
         return True
     except Exception as err:
         print(f"[Email Send Error to {to_email}]: {err}")
-        raise err
+        return False
 
+def send_email_async(to_email: str, subject: str, html_body: str, text_body: str = None):
+    """Submits email dispatch to background thread pool, allowing HTTP requests to complete in <40ms."""
+    try:
+        _email_executor.submit(send_email, to_email, subject, html_body, text_body)
+        return True
+    except Exception as err:
+        print(f"[Email Async Dispatch Error]: {err}")
+        return False

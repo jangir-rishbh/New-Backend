@@ -71,8 +71,9 @@ def save_product_metadata(product, body):
     specifications = body.get("specifications") or desc_in.get("specifications") or []
     wash_care = body.get("washCare") or desc_in.get("wash_care") or []
     package_contents = body.get("packageContents") or desc_in.get("package_contents") or []
+    size_measurements = body.get("sizeMeasurements") or body.get("size_measurements")
 
-    if short_desc or full_desc or highlights or specifications or wash_care or package_contents:
+    if short_desc or full_desc or highlights or specifications or wash_care or package_contents or size_measurements:
         d, _ = ProductDescription.objects.get_or_create(product=product)
         if short_desc is not None:
             d.short_description = str(short_desc).strip() or None
@@ -80,8 +81,12 @@ def save_product_metadata(product, body):
             d.full_description = str(full_desc).strip() or None
         if highlights is not None:
             d.highlights = to_list(highlights)
-        if specifications is not None:
-            d.specifications = to_spec_list(specifications)
+        clean_specs = to_spec_list(specifications) if specifications is not None else []
+        if size_measurements and isinstance(size_measurements, dict):
+            import json
+            clean_specs = [sp for sp in clean_specs if sp.get("key") != "_size_measurements"]
+            clean_specs.append({"key": "_size_measurements", "value": json.dumps(size_measurements)})
+        d.specifications = clean_specs
         if wash_care is not None:
             d.wash_care = to_list(wash_care)
         if package_contents is not None:
@@ -329,7 +334,7 @@ class AdminProductListView(APIView):
         variants_map = fetch_variants_by_product_ids(product_ids) if product_ids else {}
         meta_map = fetch_product_metadata_map(product_ids) if product_ids else {}
 
-        data_list = [to_api_product(p, variants_map.get(p.id), meta_map.get(p.id)) for p in products]
+        data_list = [to_api_product(p, variants_map.get(p.id), meta_map.get(p.id), include_cost_price=True) for p in products]
 
         return Response({
             "success": True,
@@ -390,7 +395,7 @@ class AdminProductListView(APIView):
             invalidate_catalog_cache()
             variants_map = fetch_variants_by_product_ids([product.id])
             meta_map = fetch_product_metadata_map([product.id])
-            data = to_api_product(product, variants_map.get(product.id), meta_map.get(product.id))
+            data = to_api_product(product, variants_map.get(product.id), meta_map.get(product.id), include_cost_price=True)
 
             return Response({
                 "success": True,
@@ -412,7 +417,7 @@ class AdminProductDetailView(APIView):
 
         variants_map = fetch_variants_by_product_ids([product.id])
         meta_map = fetch_product_metadata_map([product.id])
-        data = to_api_product(product, variants_map.get(product.id), meta_map.get(product.id))
+        data = to_api_product(product, variants_map.get(product.id), meta_map.get(product.id), include_cost_price=True)
         return Response({"success": True, "data": data}, status=status.HTTP_200_OK)
 
     def put(self, request, pk):
@@ -493,7 +498,7 @@ class AdminProductDetailView(APIView):
 
             variants_map = fetch_variants_by_product_ids([product.id])
             meta_map = fetch_product_metadata_map([product.id])
-            data = to_api_product(product, variants_map.get(product.id), meta_map.get(product.id))
+            data = to_api_product(product, variants_map.get(product.id), meta_map.get(product.id), include_cost_price=True)
 
             return Response({
                 "success": True,

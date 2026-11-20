@@ -259,7 +259,15 @@ class OrderDetailView(APIView):
 
         req_uid = str(request.user.id) if request.user else str(request.query_params.get("userId", ""))
         is_admin = getattr(request.user, "is_admin_flag", False) if request.user else False
-        if not is_admin and req_uid and str(order.user_id) != req_uid:
+
+        if not request.user and not req_uid:
+            return Response({
+                "success": False,
+                "code": "TOKEN_MISSING",
+                "message": "Authentication required: Please provide a valid Bearer token."
+            }, status=status.HTTP_401_UNAUTHORIZED)
+
+        if not is_admin and str(order.user_id) != req_uid:
             return Response({"success": False, "message": "Forbidden: Cannot access another user's order."}, status=status.HTTP_403_FORBIDDEN)
 
         items = OrderItem.objects.filter(order=order).select_related("variant__product")
@@ -333,10 +341,11 @@ class OrderCancelView(APIView):
 
         req_uid = str(request.user.id) if request.user else str((request.data or {}).get("userId", ""))
         is_admin = getattr(request.user, "is_admin_flag", False) if request.user else False
-        if not is_admin and req_uid and str(order.user_id) != req_uid:
-            return Response({"success": False, "message": "Forbidden: Cannot cancel another user's order."}, status=status.HTTP_403_FORBIDDEN)
+
         if not request.user and not req_uid:
             return Response({"success": False, "code": "TOKEN_MISSING", "message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+        if not is_admin and str(order.user_id) != req_uid:
+            return Response({"success": False, "message": "Forbidden: Cannot cancel another user's order."}, status=status.HTTP_403_FORBIDDEN)
 
         if order.order_status in ("Shipped", "Out for Delivery", "Delivered", "Cancelled", "Refunded"):
             return Response({"success": False, "message": f"Order cannot be cancelled in status: {order.order_status}"}, status=status.HTTP_400_BAD_REQUEST)
@@ -365,10 +374,11 @@ class OrderReturnView(APIView):
 
         req_uid = str(request.user.id) if request.user else str((request.data or {}).get("userId", ""))
         is_admin = getattr(request.user, "is_admin_flag", False) if request.user else False
-        if not is_admin and req_uid and str(order.user_id) != req_uid:
-            return Response({"success": False, "message": "Forbidden: Cannot return another user's order."}, status=status.HTTP_403_FORBIDDEN)
+
         if not request.user and not req_uid:
             return Response({"success": False, "code": "TOKEN_MISSING", "message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+        if not is_admin and str(order.user_id) != req_uid:
+            return Response({"success": False, "message": "Forbidden: Cannot return another user's order."}, status=status.HTTP_403_FORBIDDEN)
 
         if order.order_status != "Delivered":
             return Response({"success": False, "message": "Only delivered orders can be returned."}, status=status.HTTP_400_BAD_REQUEST)
