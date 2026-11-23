@@ -21,5 +21,6 @@ urlpatterns = [
     re_path(r"^variables/?", include("routes.admin.variables.urls")),
     re_path(r"^attributes/?", include("routes.admin.attributes.urls")),
     re_path(r"^orders/?", include("routes.admin.orders.urls")),
+    re_path(r"^inventory/?", include("routes.admin.inventory.urls")),
     re_path(r"^users/?", include("routes.admin.users.urls")),
 ]

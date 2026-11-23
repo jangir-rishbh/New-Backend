@@ -127,8 +127,13 @@ def push_table_data(sqlite_cur, pg_cur, table_name, conflict_target="id"):
     pg_col_map = get_pg_columns_info(pg_cur, table_name)
     valid_cols = [c for c in sqlite_cols if c in pg_col_map]
 
-    col_names = ", ".join(valid_cols)
-    placeholders = ", ".join(["%s"] * len(valid_cols))
+    if conflict_target != "id" and conflict_target != "composite_pivot" and "id" in valid_cols:
+        target_cols = [c for c in valid_cols if c != "id"]
+    else:
+        target_cols = list(valid_cols)
+
+    col_names = ", ".join(target_cols)
+    placeholders = ", ".join(["%s"] * len(target_cols))
 
     # Build ON CONFLICT clause
     if conflict_target == "id":
@@ -157,14 +162,14 @@ def push_table_data(sqlite_cur, pg_cur, table_name, conflict_target="id"):
             INSERT INTO {table_name} ({col_names})
             VALUES ({placeholders})
             ON CONFLICT ({conflict_target}) DO UPDATE SET
-            {', '.join([f'{c} = EXCLUDED.{c}' for c in valid_cols if c != conflict_target])};
+            {', '.join([f'{c} = EXCLUDED.{c}' for c in target_cols if c != conflict_target])};
         """
 
     # Format values for postgres
     batch = []
     for row in sqlite_rows:
         row_dict = dict(zip(sqlite_cols, row))
-        formatted_row = [format_value_for_pg(pg_col_map[c], row_dict[c]) for c in valid_cols]
+        formatted_row = [format_value_for_pg(pg_col_map[c], row_dict[c]) for c in target_cols]
         batch.append(formatted_row)
 
     psycopg2.extras.execute_batch(pg_cur, upsert_sql, batch)
@@ -216,16 +221,15 @@ def main():
         ("variant_sizes", "id"),
         ("variant_images", "id"),
         ("variant_value_pivot", "composite_pivot"),
-        ("product_descriptions", "id"),
-        ("product_inventory", "id"),
-        ("product_policies", "id"),
-        ("product_shipping", "id"),
-        ("product_tax", "id"),
-        ("product_seo", "id"),
-        ("product_filters", "id"),
+        ("product_descriptions", "product_id"),
+        ("product_inventory", "product_id"),
+        ("product_policies", "product_id"),
+        ("product_shipping", "product_id"),
+        ("product_tax", "product_id"),
+        ("product_filters", "product_id"),
         ("profiles", "id"),
-        ("admin_users", "id"),
-        ("user_details", "id"),
+        ("admin_users", "user_id"),
+        ("user_details", "user_id"),
         ("addresses", "id"),
     ]
 

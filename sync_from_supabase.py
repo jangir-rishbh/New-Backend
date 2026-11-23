@@ -41,7 +41,7 @@ def sync_from_supabase():
         "variables", "variable_values", "products", "product_variants",
         "variant_sizes", "variant_images", "variant_value_pivot",
         "product_descriptions", "product_inventory", "product_policies",
-        "product_shipping", "product_tax", "product_seo", "product_filters",
+        "product_shipping", "product_tax", "product_filters",
         "addresses", "orders", "order_items", "cart", "wishlist", "refresh_tokens"
     ]
 

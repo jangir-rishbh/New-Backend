@@ -12,6 +12,7 @@ from routes.orders.order_helpers import (
     build_timeline_entry,
     can_transition,
     format_payment_method,
+    restock_order,
 )
 
 def to_admin_order_detail(order):
@@ -34,8 +35,8 @@ def to_admin_order_detail(order):
                 img_url = img.image_url
 
         # Size
-        selected_size = "Standard"
-        if v:
+        selected_size = it.size_name or "Standard"
+        if selected_size == "Standard" and v:
             sz = VariantSize.objects.filter(variant_id=v.id).first()
             if sz:
                 selected_size = sz.size_name
@@ -247,6 +248,10 @@ class AdminOrderStatusView(APIView):
         timeline.append(build_timeline_entry(order.order_status, msg, actor="admin"))
         order.timeline = timeline
         order.save()
+
+        if order.order_status == "Cancelled":
+            restock_order(order, actor="admin")
+
         return Response({
             "success": True,
             "message": "Order status updated.",

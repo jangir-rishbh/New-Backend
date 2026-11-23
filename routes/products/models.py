@@ -57,6 +57,9 @@ class VariantSize(models.Model):
     size_name = models.TextField()
     sku = models.TextField(null=True, blank=True)
     stock = models.IntegerField(default=0)
+    price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    mrp = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    cost_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -168,23 +171,6 @@ class ProductTax(models.Model):
     class Meta:
         app_label = 'db'
         db_table = 'product_tax'
-        managed = False
-
-
-class ProductSeo(models.Model):
-    id = models.BigAutoField(primary_key=True)
-    product = models.OneToOneField(
-        Product, on_delete=models.CASCADE, db_column='product_id', related_name='seo'
-    )
-    meta_title = models.TextField(null=True, blank=True)
-    meta_description = models.TextField(null=True, blank=True)
-    canonical_url = models.TextField(null=True, blank=True)
-    keywords = ArrayField(models.TextField(), default=list, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        app_label = 'db'
-        db_table = 'product_seo'
         managed = False
 
 

@@ -5,13 +5,15 @@ from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from middlewares.authenticate import IsAuthenticatedCustom
-from db.models import Order, OrderItem, Address, ProductVariant, ProductInventory, Profile
+from db.models import Order, OrderItem, Address, ProductVariant, VariantSize, ProductInventory, Profile
 from routes.orders.order_helpers import (
     normalize_payment_status,
     normalize_order_status,
     build_timeline_entry,
+    restock_order,
 )
 from routes.addresses.views import format_address
+from config.product_cache import invalidate_product_cache, invalidate_catalog_cache
 
 class OrderCreateView(APIView):
     permission_classes = [AllowAny]
@@ -110,10 +112,14 @@ class OrderCreateView(APIView):
             refunds=[]
         )
 
+        ordered_snapshot_items = []
+        affected_product_ids = set()
+
         for it in items:
             raw_var_id = it.get("variantId") or it.get("variant_id") or it.get("id")
             qty = int(it.get("quantity", 1))
             price = float(it.get("price") or it.get("priceAtPurchase") or it.get("sellingPrice") or 0)
+            sz_name = it.get("selectedSize") or it.get("size") or it.get("sizeName") or ""
 
             if raw_var_id:
                 try:
@@ -122,15 +128,63 @@ class OrderCreateView(APIView):
                         order=order,
                         variant_id=var_id,
                         quantity=qty,
-                        price_at_purchase=price
+                        price_at_purchase=price,
+                        size_name=sz_name or None,
                     )
                     variant_row = ProductVariant.objects.filter(id=var_id).first()
+                    prod_id = variant_row.product_id if variant_row else None
+                    if prod_id:
+                        affected_product_ids.add(prod_id)
+
+                    # Deduct VariantSize stock
+                    if sz_name:
+                        vs = VariantSize.objects.filter(variant_id=var_id, size_name__iexact=str(sz_name).strip()).first()
+                        if vs:
+                            vs.stock = max(0, (vs.stock or 0) - qty)
+                            vs.save(update_fields=["stock"])
+
+                    # Deduct ProductVariant stock
                     if variant_row:
                         curr_stock = variant_row.stock or 0
                         variant_row.stock = max(0, curr_stock - qty)
                         variant_row.save(update_fields=["stock"])
+
+                    # Deduct ProductInventory stock_quantity
+                    if prod_id:
+                        inv = ProductInventory.objects.filter(product_id=prod_id).first()
+                        if inv:
+                            inv.stock_quantity = max(0, (inv.stock_quantity or 0) - qty)
+                            inv.save(update_fields=["stock_quantity"])
+
+                    ordered_snapshot_items.append({
+                        "variant_id": var_id,
+                        "product_id": prod_id,
+                        "size": sz_name,
+                        "quantity": qty,
+                        "price": price,
+                    })
                 except Exception as var_err:
                     print(f"Error processing order item variant {raw_var_id}:", var_err)
+
+        if ordered_snapshot_items:
+            notes = list(order.notes or [])
+            notes.append({
+                "type": "order_items_snapshot",
+                "items": ordered_snapshot_items,
+            })
+            order.notes = notes
+            order.save(update_fields=["notes"])
+
+        # Invalidate caches for affected products & catalog
+        for pid in affected_product_ids:
+            try:
+                invalidate_product_cache(pid)
+            except Exception:
+                pass
+        try:
+            invalidate_catalog_cache()
+        except Exception:
+            pass
 
         formatted_order = {
             "id": str(order.id),
@@ -197,8 +251,8 @@ class MyOrdersListView(APIView):
                     img = VariantImage.objects.filter(variant_id=v.id).order_by("sort_order").first()
                     if img:
                         img_url = img.image_url
-                selected_size = "Standard"
-                if v:
+                selected_size = it.size_name or "Standard"
+                if selected_size == "Standard" and v:
                     sz = VariantSize.objects.filter(variant_id=v.id).first()
                     if sz:
                         selected_size = sz.size_name
@@ -280,8 +334,8 @@ class OrderDetailView(APIView):
                 img = VariantImage.objects.filter(variant_id=v.id).order_by("sort_order").first()
                 if img:
                     img_url = img.image_url
-            selected_size = "Standard"
-            if v:
+            selected_size = it.size_name or "Standard"
+            if selected_size == "Standard" and v:
                 sz = VariantSize.objects.filter(variant_id=v.id).first()
                 if sz:
                     selected_size = sz.size_name
@@ -357,10 +411,7 @@ class OrderCancelView(APIView):
         order.save()
 
         # Restore inventory
-        items = OrderItem.objects.filter(order=order)
-        from django.db.models import F
-        for it in items:
-            ProductVariant.objects.filter(id=it.variant_id).update(stock=F("stock") + it.quantity)
+        restock_order(order, actor="customer")
 
         return Response({"success": True, "message": "Order cancelled successfully.", "data": {"id": order.id, "status": "Cancelled"}}, status=status.HTTP_200_OK)
 

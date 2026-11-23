@@ -39,6 +39,7 @@ class OrderItem(models.Model):
     )
     quantity = models.IntegerField(default=1)
     price_at_purchase = models.DecimalField(max_digits=10, decimal_places=2)
+    size_name = models.TextField(null=True, blank=True)
 
     class Meta:
         app_label = 'db'

@@ -5,7 +5,7 @@ import io
 from db.models import (
     Product, ProductVariant, VariantSize, VariantImage,
     ProductDescription, ProductInventory, ProductPolicy,
-    ProductShipping, ProductTax, ProductSeo, ProductFilter
+    ProductShipping, ProductTax, ProductFilter
 )
 
 def to_list(val):
@@ -21,15 +21,18 @@ def to_list(val):
         return [str(x).strip() for x in val if x is not None and str(x).strip()]
     if isinstance(val, str):
         v = val.strip()
-        if not v or v == "[]" or v == "{}":
+        if not v or v in ("[]", "{}", '""', "''"):
             return []
-        if v.startswith("[") and v.endswith("]"):
-            try:
-                parsed = json.loads(v)
-                if isinstance(parsed, list):
-                    return [str(x).strip() for x in parsed if x is not None and str(x).strip()]
-            except Exception:
-                pass
+        try:
+            parsed = json.loads(v)
+            if isinstance(parsed, (list, tuple, set)):
+                return to_list(parsed)
+            if isinstance(parsed, str) and (parsed.startswith("[") or parsed.startswith("{")):
+                re_parsed = json.loads(parsed)
+                if isinstance(re_parsed, (list, tuple, set)):
+                    return to_list(re_parsed)
+        except Exception:
+            pass
         if v.startswith("{") and v.endswith("}"):
             inner = v[1:-1].strip()
             if not inner:
@@ -83,6 +86,87 @@ def to_spec_list(val):
             elif item.strip():
                 res.append({"key": item.strip(), "value": ""})
     return res
+
+_CATEGORY_CACHE = {}
+
+def get_category_by_id(cat_id):
+    if not cat_id:
+        return None
+    if cat_id in _CATEGORY_CACHE:
+        return _CATEGORY_CACHE[cat_id]
+    try:
+        from routes.categories.models import Category
+        cats = list(Category.objects.select_related("parent__parent").all())
+        for c in cats:
+            _CATEGORY_CACHE[c.id] = c
+        return _CATEGORY_CACHE.get(cat_id)
+    except Exception:
+        return None
+
+def resolve_category_info(row):
+    cat_id = row.category_id if hasattr(row, "category_id") else (row.category.id if getattr(row, "category", None) else None)
+    if not cat_id:
+        return {
+            "categoryId": None,
+            "categoryName": "Men",
+            "categorySlug": "men",
+            "parentCategoryName": "Men",
+            "parentCategorySlug": "men",
+            "rootCategoryName": "Men",
+            "rootCategorySlug": "men",
+            "category": None,
+            "breadcrumbs": [{"name": "Home", "url": "/"}, {"name": "Men", "url": "/category/men"}],
+        }
+
+    cat_obj = getattr(row, "category", None) or get_category_by_id(cat_id)
+    if not cat_obj:
+        return {
+            "categoryId": cat_id,
+            "categoryName": "Men",
+            "categorySlug": "men",
+            "parentCategoryName": "Men",
+            "parentCategorySlug": "men",
+            "rootCategoryName": "Men",
+            "rootCategorySlug": "men",
+            "category": None,
+            "breadcrumbs": [{"name": "Home", "url": "/"}, {"name": "Men", "url": "/category/men"}],
+        }
+
+    chain = []
+    curr = cat_obj
+    depth = 0
+    while curr and depth < 6:
+        chain.append(curr)
+        curr = curr.parent
+        depth += 1
+
+    chain_rev = list(reversed(chain))
+    root_cat = chain_rev[0] if chain_rev else cat_obj
+    parent_cat = chain_rev[-2] if len(chain_rev) > 1 else root_cat
+
+    breadcrumbs = [{"name": "Home", "url": "/"}]
+    for c in chain_rev:
+        breadcrumbs.append({"name": c.name, "url": f"/category/{c.slug}"})
+
+    return {
+        "categoryId": cat_id,
+        "categoryName": cat_obj.name,
+        "categorySlug": cat_obj.slug,
+        "parentCategoryName": parent_cat.name,
+        "parentCategorySlug": parent_cat.slug,
+        "rootCategoryName": root_cat.name,
+        "rootCategorySlug": root_cat.slug,
+        "category": {
+            "id": cat_id,
+            "name": cat_obj.name,
+            "slug": cat_obj.slug,
+            "parentName": parent_cat.name,
+            "parentSlug": parent_cat.slug,
+            "rootName": root_cat.name,
+            "rootSlug": root_cat.slug,
+        },
+        "breadcrumbs": breadcrumbs,
+    }
 
 def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
     if not row:
@@ -149,6 +233,8 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
     package_contents = to_list(desc_meta.get("package_contents")) if desc_meta else []
 
     size_measurements = None
+    size_pricing = None
+    variant_size_pricing = None
     specifications = []
     for sp in raw_specifications:
         if sp.get("key") == "_size_measurements":
@@ -157,15 +243,64 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
                 size_measurements = json.loads(v_str) if isinstance(v_str, str) else v_str
             except Exception:
                 size_measurements = None
+        elif sp.get("key") == "_size_pricing":
+            try:
+                v_str = sp.get("value") or ""
+                size_pricing = json.loads(v_str) if isinstance(v_str, str) else v_str
+            except Exception:
+                size_pricing = None
+        elif sp.get("key") == "_variant_size_pricing":
+            try:
+                v_str = sp.get("value") or ""
+                variant_size_pricing = json.loads(v_str) if isinstance(v_str, str) else v_str
+            except Exception:
+                variant_size_pricing = None
         else:
             specifications.append(sp)
+
+    # Enrich variant sizes with size-specific pricing if present
+    if formatted_variants:
+        for v_idx, v in enumerate(formatted_variants):
+            v_sizes = v.get("sizes")
+            if isinstance(v_sizes, list):
+                v_sz_pricing = (
+                    (variant_size_pricing.get(str(v_idx)) if variant_size_pricing else None)
+                    or (variant_size_pricing.get(str(v.get("sku"))) if variant_size_pricing and v.get("sku") else None)
+                    or (variant_size_pricing.get(str(v.get("id"))) if variant_size_pricing and v.get("id") else None)
+                    or size_pricing
+                    or {}
+                )
+                if isinstance(v_sz_pricing, dict):
+                    for s in v_sizes:
+                        s_label = s.get("size") or s.get("sizeName")
+                        if s_label and s_label in v_sz_pricing:
+                            sp_info = v_sz_pricing[s_label]
+                            if isinstance(sp_info, dict):
+                                if sp_info.get("price") is not None:
+                                    s["price"] = sp_info["price"]
+                                if sp_info.get("mrp") is not None:
+                                    s["mrp"] = sp_info["mrp"]
+                                if sp_info.get("costPrice") is not None:
+                                    s["costPrice"] = sp_info["costPrice"]
+                                if sp_info.get("sku") is not None:
+                                    s["sku"] = sp_info["sku"]
+
+    cat_info = resolve_category_info(row)
 
     res = {
         "id": row.id,
         "name": row.name,
         "title": row.name,  # provide title alias for storefront compatibility
         "description": desc_meta.get("full_description") if desc_meta else (getattr(row, "description", "") or ""),
-        "categoryId": row.category_id if hasattr(row, "category_id") else (row.category.id if row.category else None),
+        "categoryId": cat_info["categoryId"],
+        "categoryName": cat_info["categoryName"],
+        "categorySlug": cat_info["categorySlug"],
+        "parentCategoryName": cat_info["parentCategoryName"],
+        "parentCategorySlug": cat_info["parentCategorySlug"],
+        "rootCategoryName": cat_info["rootCategoryName"],
+        "rootCategorySlug": cat_info["rootCategorySlug"],
+        "category": cat_info["category"],
+        "breadcrumbs": cat_info["breadcrumbs"],
         "price": selling_price,
         "sellingPrice": selling_price,
         "mrp": row_mrp,
@@ -191,6 +326,8 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
         "packageContents": package_contents,
         "sku": inv_meta.get("sku") if inv_meta else None,
         "sizeMeasurements": size_measurements,
+        "sizePricing": size_pricing,
+        "variantSizePricing": variant_size_pricing,
     }
 
     if formatted_variants is not None:
@@ -242,7 +379,14 @@ def fetch_variants_by_product_ids(product_ids):
     sizes_by_variant = {}
     for s in sizes:
         sizes_by_variant.setdefault(s.variant_id, []).append({
-            "id": s.id, "size": s.size_name, "sizeName": s.size_name, "stock": s.stock, "sku": s.sku
+            "id": s.id,
+            "size": s.size_name,
+            "sizeName": s.size_name,
+            "stock": s.stock,
+            "sku": s.sku,
+            "price": float(s.price) if s.price is not None else None,
+            "mrp": float(s.mrp) if s.mrp is not None else None,
+            "costPrice": float(s.cost_price) if s.cost_price is not None else None,
         })
 
     images = VariantImage.objects.filter(variant_id__in=v_ids).order_by("sort_order")
@@ -293,7 +437,6 @@ def fetch_product_metadata_map(product_ids):
     policies = {p.product_id: p for p in ProductPolicy.objects.filter(product_id__in=product_ids)}
     shipping = {s.product_id: s for s in ProductShipping.objects.filter(product_id__in=product_ids)}
     tax = {t.product_id: t for t in ProductTax.objects.filter(product_id__in=product_ids)}
-    seo = {s.product_id: s for s in ProductSeo.objects.filter(product_id__in=product_ids)}
     filters = {f.product_id: f for f in ProductFilter.objects.filter(product_id__in=product_ids)}
 
     res_map = {}
@@ -345,14 +488,6 @@ def fetch_product_metadata_map(product_ids):
                 "gst_rate": float(t.gst_rate) if t.gst_rate else 0.0,
                 "hsn_code": t.hsn_code,
                 "tax_included": t.tax_included,
-            }
-        se = seo.get(pid)
-        if se:
-            meta["seo"] = {
-                "meta_title": se.meta_title,
-                "meta_description": se.meta_description,
-                "canonical_url": se.canonical_url,
-                "keywords": to_list(se.keywords),
             }
         f = filters.get(pid)
         if f:
@@ -455,12 +590,21 @@ def to_listing_api_product(row, variants=None, default_stock=0, include_cost_pri
             v_copy["attributes"] = {}
         formatted_variants.append(v_copy)
 
+    cat_info = resolve_category_info(row)
+
     return {
         "id": row.id,
         "name": row.name,
         "title": row.name,
         "description": getattr(row, "description", "") or "",
-        "categoryId": row.category_id if hasattr(row, "category_id") else (row.category.id if row.category else None),
+        "categoryId": cat_info["categoryId"],
+        "categoryName": cat_info["categoryName"],
+        "categorySlug": cat_info["categorySlug"],
+        "parentCategoryName": cat_info["parentCategoryName"],
+        "parentCategorySlug": cat_info["parentCategorySlug"],
+        "rootCategoryName": cat_info["rootCategoryName"],
+        "rootCategorySlug": cat_info["rootCategorySlug"],
+        "category": cat_info["category"],
         "price": selling_price,
         "sellingPrice": selling_price,
         "mrp": row_mrp,
@@ -585,12 +729,21 @@ def to_admin_lean_product(row, variants=None, inventory=None, include_cost_price
         v_copy["attributes"] = {}
         formatted_variants.append(v_copy)
 
+    cat_info = resolve_category_info(row)
+
     return {
         "id": row.id,
         "name": row.name,
         "title": row.name,
         "description": getattr(row, "description", "") or "",
-        "categoryId": row.category_id if hasattr(row, "category_id") else (row.category.id if row.category else None),
+        "categoryId": cat_info["categoryId"],
+        "categoryName": cat_info["categoryName"],
+        "categorySlug": cat_info["categorySlug"],
+        "parentCategoryName": cat_info["parentCategoryName"],
+        "parentCategorySlug": cat_info["parentCategorySlug"],
+        "rootCategoryName": cat_info["rootCategoryName"],
+        "rootCategorySlug": cat_info["rootCategorySlug"],
+        "category": cat_info["category"],
         "price": selling_price,
         "sellingPrice": selling_price,
         "mrp": row_mrp,

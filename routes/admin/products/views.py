@@ -10,7 +10,7 @@ from middlewares.require_admin import IsAdminUserStrict
 from db.models import (
     Category, Product, ProductVariant, VariantSize, VariantImage,
     ProductDescription, ProductInventory, ProductPolicy,
-    ProductShipping, ProductTax, ProductSeo, ProductFilter,
+    ProductShipping, ProductTax, ProductFilter,
     Variable, VariableValue, OrderItem, Cart
 )
 from utils.product_helpers import (
@@ -77,6 +77,55 @@ def save_product_metadata(product, body):
     wash_care = body.get("washCare") or desc_in.get("wash_care") or []
     package_contents = body.get("packageContents") or desc_in.get("package_contents") or []
     size_measurements = body.get("sizeMeasurements") or body.get("size_measurements")
+    size_pricing = body.get("sizePricing") or body.get("size_pricing")
+    variant_size_pricing = body.get("variantSizePricing") or body.get("variant_size_pricing")
+
+    # Auto-extract size pricing from variants list if not explicitly provided
+    variants_input = body.get("variants")
+    if isinstance(variants_input, list) and variants_input:
+        if not size_pricing:
+            extracted_pricing = {}
+            for v in variants_input:
+                v_sizes = v.get("sizes") or []
+                if isinstance(v_sizes, list):
+                    for sz in v_sizes:
+                        if isinstance(sz, dict):
+                            s_name = sz.get("size") or sz.get("sizeName")
+                            if s_name and (sz.get("price") is not None or sz.get("mrp") is not None):
+                                if s_name not in extracted_pricing:
+                                    extracted_pricing[s_name] = {
+                                        "price": str(sz.get("price") or ""),
+                                        "mrp": str(sz.get("mrp") or ""),
+                                        "costPrice": str(sz.get("costPrice") or ""),
+                                        "sku": str(sz.get("sku") or ""),
+                                        "stock": str(sz.get("stock") or ""),
+                                    }
+            if extracted_pricing:
+                size_pricing = extracted_pricing
+
+        if not variant_size_pricing:
+            extracted_var_pricing = {}
+            for v_idx, v in enumerate(variants_input):
+                v_sizes = v.get("sizes") or []
+                if isinstance(v_sizes, list):
+                    v_map = {}
+                    for sz in v_sizes:
+                        if isinstance(sz, dict):
+                            s_name = sz.get("size") or sz.get("sizeName")
+                            if s_name and (sz.get("price") is not None or sz.get("mrp") is not None):
+                                v_map[s_name] = {
+                                    "price": str(sz.get("price") or ""),
+                                    "mrp": str(sz.get("mrp") or ""),
+                                    "costPrice": str(sz.get("costPrice") or ""),
+                                    "sku": str(sz.get("sku") or ""),
+                                    "stock": str(sz.get("stock") or ""),
+                                }
+                    if v_map:
+                        extracted_var_pricing[str(v_idx)] = v_map
+                        if v.get("sku"):
+                            extracted_var_pricing[str(v["sku"])] = v_map
+            if extracted_var_pricing:
+                variant_size_pricing = extracted_var_pricing
 
     filt_in = body.get("filters") or {}
     known_filter_fields = {"tags", "fabric", "pattern", "sleeve", "neck", "fit", "occasion", "season", "colorFamily", "color_family"}
@@ -102,7 +151,7 @@ def save_product_metadata(product, body):
                 label = attr_key_names.get(k, k.replace("_", " ").title())
                 filter_specs.append({"key": label, "value": val_str})
 
-    if short_desc or full_desc or highlights or specifications or wash_care or package_contents or size_measurements or filter_specs:
+    if short_desc or full_desc or highlights or specifications or wash_care or package_contents or size_measurements or size_pricing or variant_size_pricing or filter_specs:
         d, _ = ProductDescription.objects.get_or_create(product=product)
         if short_desc is not None:
             d.short_description = str(short_desc).strip() or None
@@ -115,10 +164,30 @@ def save_product_metadata(product, body):
         for fsp in filter_specs:
             if fsp["key"] not in existing_keys:
                 clean_specs.append(fsp)
+
+        # Existing specifications mapping to prevent wiping out data during partial updates
+        existing_specs = to_spec_list(d.specifications) if d.specifications else []
+        existing_map = {esp.get("key"): esp.get("value") for esp in existing_specs if isinstance(esp, dict)}
+
+        import json
         if size_measurements and isinstance(size_measurements, dict):
-            import json
             clean_specs = [sp for sp in clean_specs if sp.get("key") != "_size_measurements"]
             clean_specs.append({"key": "_size_measurements", "value": json.dumps(size_measurements)})
+        elif "_size_measurements" in existing_map and not any(sp.get("key") == "_size_measurements" for sp in clean_specs):
+            clean_specs.append({"key": "_size_measurements", "value": existing_map["_size_measurements"]})
+
+        if size_pricing and isinstance(size_pricing, dict):
+            clean_specs = [sp for sp in clean_specs if sp.get("key") != "_size_pricing"]
+            clean_specs.append({"key": "_size_pricing", "value": json.dumps(size_pricing)})
+        elif "_size_pricing" in existing_map and not any(sp.get("key") == "_size_pricing" for sp in clean_specs):
+            clean_specs.append({"key": "_size_pricing", "value": existing_map["_size_pricing"]})
+
+        if variant_size_pricing and isinstance(variant_size_pricing, dict):
+            clean_specs = [sp for sp in clean_specs if sp.get("key") != "_variant_size_pricing"]
+            clean_specs.append({"key": "_variant_size_pricing", "value": json.dumps(variant_size_pricing)})
+        elif "_variant_size_pricing" in existing_map and not any(sp.get("key") == "_variant_size_pricing" for sp in clean_specs):
+            clean_specs.append({"key": "_variant_size_pricing", "value": existing_map["_variant_size_pricing"]})
+
         d.specifications = clean_specs
         if wash_care is not None:
             d.wash_care = to_list(wash_care)
@@ -307,9 +376,20 @@ def sync_product_variants(product, variants_in):
             if isinstance(sz, dict):
                 s_name = str(sz.get("sizeName") or sz.get("name") or sz.get("size") or "").strip()
                 s_stock = parse_int(sz.get("stock"), default=0)
-                s_sku = str(sz.get("sku") or "").strip() or None
+                s_sku = str(sz.get("sku") or "").strip() or (f"{v_sku}-{s_name}" if v_sku else f"SKU-{product.id}-{pv.id}-{s_name}")
+                s_price = parse_decimal(sz.get("price"), default=price)
+                s_mrp = parse_decimal(sz.get("mrp"), default=mrp)
+                s_cost = parse_decimal(sz.get("costPrice")) if sz.get("costPrice") is not None else None
                 if s_name:
-                    VariantSize.objects.create(variant=pv, size_name=s_name, stock=s_stock, sku=s_sku)
+                    VariantSize.objects.create(
+                        variant=pv,
+                        size_name=s_name,
+                        stock=s_stock,
+                        sku=s_sku,
+                        price=s_price,
+                        mrp=s_mrp,
+                        cost_price=s_cost,
+                    )
 
         # Attributes pivot
         attrs = v.get("attributes")
