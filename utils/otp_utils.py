@@ -121,7 +121,7 @@ def verify_otp(email: str, input_otp: str, purpose: str = "generic"):
             return {"valid": False, "reason": "LOCKED_OUT", "message": "Maximum OTP verification attempts exceeded. Please request a new OTP."}
         return {"valid": False, "reason": "INVALID", "remainingAttempts": remaining, "message": f"Invalid OTP. {remaining} attempts remaining."}
 
-def send_otp_email(to_email: str, otp: str, purpose_label: str = "verification", background: bool = True):
+def send_otp_email(to_email: str, otp: str, purpose_label: str = "verification", background: bool = False):
     subject = f"Your Ma Baba Cloth Store {purpose_label.title()} OTP: {otp}"
     html = f"""
     <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 8px;">

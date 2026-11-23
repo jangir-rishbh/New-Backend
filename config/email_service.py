@@ -27,15 +27,24 @@ def send_email(to_email: str, subject: str, html_body: str, text_body: str = Non
     if html_body:
         msg.attach(MIMEText(html_body, "html"))
 
+    server = None
     try:
-        server = smtplib.SMTP(host, port, timeout=10)
+        server = smtplib.SMTP(host, port, timeout=8)
         server.starttls()
         server.login(user, password)
         server.sendmail(from_email, [to_email], msg.as_string())
-        server.quit()
+        try:
+            server.quit()
+        except Exception:
+            pass
         return True
     except Exception as err:
         print(f"[Email Send Error to {to_email}]: {err}")
+        if server:
+            try:
+                server.close()
+            except Exception:
+                pass
         return False
 
 def send_email_async(to_email: str, subject: str, html_body: str, text_body: str = None):

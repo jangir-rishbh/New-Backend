@@ -298,7 +298,9 @@ class LoginSendVerifyOtpView(APIView):
                 "data": {"remainingCooldown": ttl}
             }, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
-        send_otp_email(email, store_res["otp"], purpose_label="login email verification")
+        sent = send_otp_email(email, store_res["otp"], purpose_label="login email verification", background=False)
+        if not sent:
+            return Response({"success": False, "message": "Failed to dispatch verification email. Please try again."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response({"success": True, "message": "Verification OTP sent to your email."}, status=status.HTTP_200_OK)
 
 @method_decorator(ratelimit(key='ip', rate='5/m', method='POST', block=True), name='post')
@@ -394,7 +396,9 @@ class LoginSendEmailOtpView(APIView):
                 "data": {"remainingCooldown": ttl}
             }, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
-        send_otp_email(email, store_res["otp"], purpose_label="login")
+        sent = send_otp_email(email, store_res["otp"], purpose_label="login", background=False)
+        if not sent:
+            return Response({"success": False, "message": "Failed to dispatch login OTP email. Please try again."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response({"success": True, "message": "Login OTP sent to your registered email."}, status=status.HTTP_200_OK)
 
 @method_decorator(ratelimit(key='ip', rate='5/m', method='POST', block=True), name='post')
@@ -640,7 +644,9 @@ class SendOtpView(APIView):
                 "data": {"remainingCooldown": ttl}
             }, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
-        send_otp_email(email, store_res["otp"], purpose_label="verification")
+        sent = send_otp_email(email, store_res["otp"], purpose_label="verification", background=False)
+        if not sent:
+            return Response({"success": False, "message": "Failed to dispatch OTP email. Please try again."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response({"success": True, "message": "OTP sent successfully to your email."}, status=status.HTTP_200_OK)
 
 class VerifyOtpView(APIView):
@@ -692,7 +698,9 @@ class SendResetOtpView(APIView):
                 "data": {"remainingCooldown": ttl}
             }, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
-        send_otp_email(email, store_res["otp"], purpose_label="password reset")
+        sent = send_otp_email(email, store_res["otp"], purpose_label="password reset", background=False)
+        if not sent:
+            return Response({"success": False, "message": "Failed to dispatch reset OTP email. Please try again."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response({"success": True, "message": "Reset OTP sent successfully to your email."}, status=status.HTTP_200_OK)
 
 class VerifyResetOtpView(APIView):
