@@ -15,7 +15,15 @@ class AdminUploadImageView(APIView):
         try:
             up_res = upload_image(file_obj, folder="mababa-catalog")
             url = up_res.get("secure_url") or up_res.get("url")
-            return Response({"success": True, "url": url, "data": {"url": url}}, status=status.HTTP_200_OK)
+            return Response({
+                "success": True,
+                "url": url,
+                "imageUrl": url,
+                "data": {
+                    "url": url,
+                    "imageUrl": url,
+                }
+            }, status=status.HTTP_200_OK)
         except Exception as err:
             return Response({"success": False, "message": f"Upload failed: {str(err)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 

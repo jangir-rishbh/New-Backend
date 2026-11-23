@@ -34,6 +34,7 @@ class ProductVariant(models.Model):
     product = models.ForeignKey(
         Product, on_delete=models.CASCADE, db_column='product_id', related_name='variants'
     )
+    sku = models.TextField(null=True, blank=True)
     price = models.DecimalField(max_digits=10, decimal_places=2)
     mrp = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     stock = models.IntegerField(default=0)
@@ -54,6 +55,7 @@ class VariantSize(models.Model):
         ProductVariant, on_delete=models.CASCADE, db_column='variant_id', related_name='sizes'
     )
     size_name = models.TextField()
+    sku = models.TextField(null=True, blank=True)
     stock = models.IntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 

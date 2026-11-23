@@ -2,6 +2,7 @@ import math
 import logging
 from decimal import Decimal, InvalidOperation
 from django.db import transaction, connection
+from django.db.models import Q
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
@@ -77,7 +78,31 @@ def save_product_metadata(product, body):
     package_contents = body.get("packageContents") or desc_in.get("package_contents") or []
     size_measurements = body.get("sizeMeasurements") or body.get("size_measurements")
 
-    if short_desc or full_desc or highlights or specifications or wash_care or package_contents or size_measurements:
+    filt_in = body.get("filters") or {}
+    known_filter_fields = {"tags", "fabric", "pattern", "sleeve", "neck", "fit", "occasion", "season", "colorFamily", "color_family"}
+    attr_key_names = {
+        "material": "Material",
+        "cardSlots": "Card Slots",
+        "card_slots": "Card Slots",
+        "compartments": "Compartments",
+        "closureType": "Closure Type",
+        "closure_type": "Closure Type",
+        "coinPocket": "Coin Pocket",
+        "coin_pocket": "Coin Pocket",
+        "soleMaterial": "Sole Material",
+        "sole_material": "Sole Material",
+        "upperMaterial": "Upper Material",
+        "upper_material": "Upper Material",
+    }
+    filter_specs = []
+    for k, v in filt_in.items():
+        if k not in known_filter_fields and v:
+            val_str = str(v).strip()
+            if val_str:
+                label = attr_key_names.get(k, k.replace("_", " ").title())
+                filter_specs.append({"key": label, "value": val_str})
+
+    if short_desc or full_desc or highlights or specifications or wash_care or package_contents or size_measurements or filter_specs:
         d, _ = ProductDescription.objects.get_or_create(product=product)
         if short_desc is not None:
             d.short_description = str(short_desc).strip() or None
@@ -86,6 +111,10 @@ def save_product_metadata(product, body):
         if highlights is not None:
             d.highlights = to_list(highlights)
         clean_specs = to_spec_list(specifications) if specifications is not None else []
+        existing_keys = {sp.get("key") for sp in clean_specs if isinstance(sp, dict)}
+        for fsp in filter_specs:
+            if fsp["key"] not in existing_keys:
+                clean_specs.append(fsp)
         if size_measurements and isinstance(size_measurements, dict):
             import json
             clean_specs = [sp for sp in clean_specs if sp.get("key") != "_size_measurements"]
@@ -182,20 +211,6 @@ def save_product_metadata(product, body):
             t.tax_included = bool(tax_in.get("taxIncludedInPrice") if "taxIncludedInPrice" in tax_in else tax_in.get("tax_included"))
         t.save()
 
-    # 6. ProductSeo
-    seo_in = body.get("seo") or {}
-    if seo_in:
-        se, _ = ProductSeo.objects.get_or_create(product=product)
-        if "metaTitle" in seo_in or "meta_title" in seo_in:
-            se.meta_title = str(seo_in.get("metaTitle") or seo_in.get("meta_title") or "").strip() or None
-        if "metaDescription" in seo_in or "meta_description" in seo_in:
-            se.meta_description = str(seo_in.get("metaDescription") or seo_in.get("meta_description") or "").strip() or None
-        if "canonicalUrl" in seo_in or "canonical_url" in seo_in:
-            se.canonical_url = str(seo_in.get("canonicalUrl") or seo_in.get("canonical_url") or "").strip() or None
-        if "keywords" in seo_in:
-            se.keywords = to_list(seo_in["keywords"])
-        se.save()
-
     # 7. ProductFilter
     filt_in = body.get("filters") or {}
     tags_in = body.get("tags") or filt_in.get("tags") or []
@@ -228,6 +243,14 @@ def sync_product_variants(product, variants_in):
         for vv in var_values:
             if vv.variable and vv.variable.name and vv.label:
                 val_map[f"{vv.variable.name.lower()}::{vv.label.lower()}"] = vv.id
+                # Generic size aliases for Men Footwear Size, Men Waist Size, Free Size, Size
+                if vv.variable.variable_type == "size" or "size" in vv.variable.name.lower():
+                    val_map[f"size::{vv.label.lower()}"] = vv.id
+                    val_map[vv.label.lower()] = vv.id
+                # Generic colour aliases
+                if vv.variable.variable_type == "color" or "colour" in vv.variable.name.lower() or "color" in vv.variable.name.lower():
+                    val_map[f"colour::{vv.label.lower()}"] = vv.id
+                    val_map[f"color::{vv.label.lower()}"] = vv.id
     except Exception as err:
         logger.warning("Could not build variable value map: %s", err)
 
@@ -248,8 +271,10 @@ def sync_product_variants(product, variants_in):
             if size_stock_sum > 0:
                 stock = size_stock_sum
 
+        v_sku = str(v.get("sku") or "").strip() or None
         if idx < num_existing:
             pv = existing_variants[idx]
+            pv.sku = v_sku
             pv.price = price
             pv.mrp = mrp
             pv.stock = stock
@@ -262,6 +287,7 @@ def sync_product_variants(product, variants_in):
         else:
             pv = ProductVariant.objects.create(
                 product=product,
+                sku=v_sku,
                 price=price,
                 mrp=mrp,
                 stock=stock,
@@ -281,16 +307,46 @@ def sync_product_variants(product, variants_in):
             if isinstance(sz, dict):
                 s_name = str(sz.get("sizeName") or sz.get("name") or sz.get("size") or "").strip()
                 s_stock = parse_int(sz.get("stock"), default=0)
+                s_sku = str(sz.get("sku") or "").strip() or None
                 if s_name:
-                    VariantSize.objects.create(variant=pv, size_name=s_name, stock=s_stock)
+                    VariantSize.objects.create(variant=pv, size_name=s_name, stock=s_stock, sku=s_sku)
 
         # Attributes pivot
         attrs = v.get("attributes")
-        if isinstance(attrs, dict) and attrs and val_map:
+        if isinstance(attrs, dict) and attrs:
             for k, val in attrs.items():
+                if not val or not str(val).strip():
+                    continue
                 k_str = str(k).strip().lower()
                 val_str = str(val).strip().lower()
-                matched_id = val_map.get(f"{k_str}::{val_str}")
+                matched_id = val_map.get(f"{k_str}::{val_str}") if val_map else None
+                if not matched_id and val_map:
+                    matched_id = val_map.get(val_str)
+
+                # If colour or size is not in val_map, dynamically create it in VariableValue
+                if not matched_id:
+                    try:
+                        v_target = None
+                        if "colour" in k_str or "color" in k_str:
+                            v_target = Variable.objects.filter(Q(name__icontains="colour") | Q(name__icontains="color")).first()
+                        elif "size" in k_str:
+                            v_target = Variable.objects.filter(Q(name__icontains="size")).first()
+                        else:
+                            v_target = Variable.objects.filter(name__iexact=str(k).strip()).first()
+
+                        if v_target:
+                            new_vv, _ = VariableValue.objects.get_or_create(
+                                variable=v_target,
+                                label=str(val).strip(),
+                                defaults={"value": str(val).strip().lower()}
+                            )
+                            matched_id = new_vv.id
+                            if val_map is not None:
+                                val_map[f"{k_str}::{val_str}"] = matched_id
+                                val_map[val_str] = matched_id
+                    except Exception as auto_err:
+                        logger.warning("Could not auto-create variable value for %s=%s: %s", k, val, auto_err)
+
                 if matched_id:
                     with connection.cursor() as cursor:
                         cursor.execute(

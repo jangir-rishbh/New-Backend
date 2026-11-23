@@ -111,6 +111,9 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
         if imgs and len(imgs) > 0:
             primary_image = imgs[0]
             break
+        elif v.get("image"):
+            primary_image = v.get("image")
+            break
 
     selling_price = row_selling_price if row_selling_price is not None else base_price
 
@@ -239,7 +242,7 @@ def fetch_variants_by_product_ids(product_ids):
     sizes_by_variant = {}
     for s in sizes:
         sizes_by_variant.setdefault(s.variant_id, []).append({
-            "id": s.id, "size": s.size_name, "sizeName": s.size_name, "stock": s.stock
+            "id": s.id, "size": s.size_name, "sizeName": s.size_name, "stock": s.stock, "sku": s.sku
         })
 
     images = VariantImage.objects.filter(variant_id__in=v_ids).order_by("sort_order")
@@ -270,6 +273,7 @@ def fetch_variants_by_product_ids(product_ids):
         v_dict = {
             "id": v.id,
             "productId": v.product_id,
+            "sku": v.sku,
             "attributes": attrs,
             "price": float(v.price),
             "mrp": float(v.mrp or 0),
@@ -430,6 +434,9 @@ def to_listing_api_product(row, variants=None, default_stock=0, include_cost_pri
         if imgs and len(imgs) > 0:
             primary_image = imgs[0]
             break
+        elif v.get("image"):
+            primary_image = v.get("image")
+            break
 
     selling_price = row_selling_price if row_selling_price is not None else base_price
 
@@ -508,6 +515,7 @@ def fetch_admin_lean_products(product_ids):
         v_dict = {
             "id": v.id,
             "productId": v.product_id,
+            "sku": v.sku,
             "price": float(v.price),
             "mrp": float(v.mrp or 0),
             "stock": v.stock,
@@ -537,15 +545,14 @@ def to_admin_lean_product(row, variants=None, inventory=None, include_cost_price
     row_cost_price = float(row.cost_price) if row.cost_price is not None else None
 
     # Calculate stock and SKU
-    if inventory and inventory.stock_quantity is not None:
-        total_stock = int(inventory.stock_quantity)
-        sku_val = inventory.sku
-    elif variant_list:
+    if variant_list:
         total_stock = sum(int(v.get("stock") or 0) for v in variant_list)
-        sku_val = None
+    elif inventory and inventory.stock_quantity is not None:
+        total_stock = int(inventory.stock_quantity)
     else:
         total_stock = 0
-        sku_val = None
+
+    sku_val = inventory.sku if (inventory and inventory.sku) else None
 
     if variant_list:
         base_price = min(float(v.get("price") or 0) for v in variant_list)
@@ -557,6 +564,9 @@ def to_admin_lean_product(row, variants=None, inventory=None, include_cost_price
         imgs = v.get("images") or []
         if imgs and len(imgs) > 0:
             primary_image = imgs[0]
+            break
+        elif v.get("image"):
+            primary_image = v.get("image")
             break
 
     selling_price = row_selling_price if row_selling_price is not None else base_price
