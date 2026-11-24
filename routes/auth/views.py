@@ -246,7 +246,7 @@ class LoginVerifyOtpView(APIView):
         ip = get_client_ip(request)
         ua = request.META.get("HTTP_USER_AGENT")
 
-        session_info = create_refresh_session(user.id, ip=ip, user_agent=ua)
+        session_info = create_refresh_session(user.id, ip=ip, user_agent=ua, is_admin=is_admin_request(request))
         access_token = sign_access_token(user)
 
         user_dict = {
@@ -344,7 +344,7 @@ class LoginVerifyEmailView(APIView):
         ip = get_client_ip(request)
         ua = request.META.get("HTTP_USER_AGENT")
 
-        session_info = create_refresh_session(user.id, ip=ip, user_agent=ua)
+        session_info = create_refresh_session(user.id, ip=ip, user_agent=ua, is_admin=is_admin_request(request))
         access_token = sign_access_token(user)
 
         user_dict = {
@@ -477,7 +477,7 @@ class RefreshTokenView(APIView):
                         is_cand_admin = AdminUser.objects.filter(user_id=cand_user.id).exists() or cand_user.role in ("admin", "super_admin")
                         if is_cand_admin:
                             # Auto-bootstrap dedicated admin session so subsequent actions/logouts are independent
-                            new_admin_session = create_refresh_session(cand_user.id, ip=get_client_ip(request), user_agent=request.META.get("HTTP_USER_AGENT"))
+                            new_admin_session = create_refresh_session(cand_user.id, ip=get_client_ip(request), user_agent=request.META.get("HTTP_USER_AGENT"), is_admin=True)
                             raw_token = new_admin_session["raw_token"]
         else:
             raw_token = request.COOKIES.get(CUSTOMER_COOKIE_NAME)
@@ -491,7 +491,7 @@ class RefreshTokenView(APIView):
         ip = get_client_ip(request)
         ua = request.META.get("HTTP_USER_AGENT")
 
-        result = rotate_refresh_token(raw_token, ip=ip, user_agent=ua)
+        result = rotate_refresh_token(raw_token, ip=ip, user_agent=ua, is_admin=target_is_admin)
         if not result["success"]:
             res = Response({
                 "success": False,
