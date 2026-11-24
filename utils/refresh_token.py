@@ -2,10 +2,15 @@ import os
 import secrets
 import hashlib
 import logging
+import http.cookies
 from datetime import datetime, timezone, timedelta
 from django.conf import settings
 from db.models import RefreshToken, Profile
 from config.redis_client import redis_client
+
+# Support modern CHIPS (Partitioned) cookie attribute in Python standard library
+http.cookies.Morsel._reserved.setdefault("partitioned", "Partitioned")
+http.cookies.Morsel._flags.add("partitioned")
 
 logger = logging.getLogger(__name__)
 
@@ -32,11 +37,18 @@ def hash_token(raw_token: str) -> str:
 def get_cookie_name(is_admin: bool = False) -> str:
     return ADMIN_COOKIE_NAME if is_admin else CUSTOMER_COOKIE_NAME
 
-def get_cookie_options(is_admin: bool = False):
+def get_cookie_options(is_admin: bool = False, request=None):
     is_prod = not getattr(settings, "DEBUG", True)
     ttl = get_refresh_ttl(is_admin=is_admin)
     cookie_domain = os.getenv("COOKIE_DOMAIN", None) or getattr(settings, "COOKIE_DOMAIN", None)
     
+    # Auto-scoping: if cookie_domain not set and request is on *.mababa.store, scope to .mababa.store
+    if not cookie_domain and is_prod and request:
+        origin = request.headers.get("Origin") or request.headers.get("origin") or ""
+        host = request.get_host().split(":")[0].lower() if hasattr(request, "get_host") else ""
+        if "mababa.store" in origin or "mababa.store" in host:
+            cookie_domain = ".mababa.store"
+
     opts = {
         "key": get_cookie_name(is_admin),
         "httponly": True,
@@ -49,8 +61,8 @@ def get_cookie_options(is_admin: bool = False):
         opts["domain"] = cookie_domain
     return opts
 
-def set_refresh_cookie(response, raw_token: str, is_admin: bool = False):
-    opts = get_cookie_options(is_admin=is_admin)
+def set_refresh_cookie(response, raw_token: str, is_admin: bool = False, request=None):
+    opts = get_cookie_options(is_admin=is_admin, request=request)
     cookie_kwargs = {
         "key": opts["key"],
         "value": raw_token,
@@ -64,8 +76,17 @@ def set_refresh_cookie(response, raw_token: str, is_admin: bool = False):
         cookie_kwargs["domain"] = opts["domain"]
     response.set_cookie(**cookie_kwargs)
 
-def clear_refresh_cookie(response, is_admin: bool = False):
-    opts = get_cookie_options(is_admin=is_admin)
+    # Attach modern CHIPS (Partitioned) flag for cross-site cookie persistence in Chromium
+    if opts["secure"]:
+        try:
+            cookie_key = opts["key"]
+            if cookie_key in response.cookies:
+                response.cookies[cookie_key]["partitioned"] = True
+        except Exception as e:
+            logger.warning(f"Failed to set partitioned cookie flag: {e}")
+
+def clear_refresh_cookie(response, is_admin: bool = False, request=None):
+    opts = get_cookie_options(is_admin=is_admin, request=request)
     cookie_kwargs = {
         "key": opts["key"],
         "path": opts["path"],
@@ -74,6 +95,13 @@ def clear_refresh_cookie(response, is_admin: bool = False):
     if "domain" in opts:
         cookie_kwargs["domain"] = opts["domain"]
     response.delete_cookie(**cookie_kwargs)
+    if opts["secure"]:
+        try:
+            cookie_key = opts["key"]
+            if cookie_key in response.cookies:
+                response.cookies[cookie_key]["partitioned"] = True
+        except Exception:
+            pass
 
 def auto_cleanup_expired_tokens(days: int = 7) -> int:
     """

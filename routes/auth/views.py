@@ -277,7 +277,7 @@ class LoginVerifyOtpView(APIView):
             }
         }, status=status.HTTP_200_OK)
 
-        set_refresh_cookie(res, session_info["raw_token"], is_admin=is_admin_request(request))
+        set_refresh_cookie(res, session_info["raw_token"], is_admin=is_admin_request(request), request=request)
         return res
 
 @method_decorator(ratelimit(key='ip', rate='5/m', method='POST', block=True), name='post')
@@ -375,7 +375,7 @@ class LoginVerifyEmailView(APIView):
             }
         }, status=status.HTTP_200_OK)
 
-        set_refresh_cookie(res, session_info["raw_token"], is_admin=is_admin_request(request))
+        set_refresh_cookie(res, session_info["raw_token"], is_admin=is_admin_request(request), request=request)
         return res
 
 @method_decorator(ratelimit(key='ip', rate='5/m', method='POST', block=True), name='post')
@@ -485,6 +485,7 @@ class RefreshTokenView(APIView):
         if not raw_token:
             return Response({
                 "success": False,
+                "code": "COOKIE_MISSING",
                 "message": "Authentication required: Refresh token cookie is missing or empty."
             }, status=status.HTTP_401_UNAUTHORIZED)
 
@@ -498,7 +499,7 @@ class RefreshTokenView(APIView):
                 "code": result.get("reason"),
                 "message": "Security alert: Compromised session detected. All sessions terminated." if result.get("reason") == "REPLAY_ATTACK_DETECTED" else "Session expired or invalid. Please log in again."
             }, status=status.HTTP_401_UNAUTHORIZED)
-            clear_refresh_cookie(res, is_admin=target_is_admin)
+            clear_refresh_cookie(res, is_admin=target_is_admin, request=request)
             return res
 
         user = result["user"]
@@ -514,7 +515,7 @@ class RefreshTokenView(APIView):
                 "code": "FORBIDDEN",
                 "message": "Access denied: Account does not have administrative privileges."
             }, status=status.HTTP_403_FORBIDDEN)
-            clear_refresh_cookie(res, is_admin=True)
+            clear_refresh_cookie(res, is_admin=True, request=request)
             return res
 
         user.is_admin_flag = is_admin
@@ -552,7 +553,7 @@ class RefreshTokenView(APIView):
         }, status=status.HTTP_200_OK)
 
         if not result.get("grace_window") and result.get("new_token"):
-            set_refresh_cookie(res, result["new_token"], is_admin=target_is_admin)
+            set_refresh_cookie(res, result["new_token"], is_admin=target_is_admin, request=request)
 
         return res
 
@@ -569,7 +570,7 @@ class LogoutView(APIView):
                 "success": True,
                 "message": "Admin logged out successfully. Session revoked."
             }, status=status.HTTP_200_OK)
-            clear_refresh_cookie(res, is_admin=True)
+            clear_refresh_cookie(res, is_admin=True, request=request)
             return res
         else:
             raw_token = request.COOKIES.get(CUSTOMER_COOKIE_NAME)
@@ -579,7 +580,7 @@ class LogoutView(APIView):
                 "success": True,
                 "message": "Logged out successfully. Session revoked."
             }, status=status.HTTP_200_OK)
-            clear_refresh_cookie(res, is_admin=False)
+            clear_refresh_cookie(res, is_admin=False, request=request)
             return res
 
 @method_decorator(ratelimit(key='ip', rate='10/m', method='GET', block=True), name='get')
