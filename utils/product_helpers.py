@@ -389,10 +389,12 @@ def fetch_variants_by_product_ids(product_ids):
             "costPrice": float(s.cost_price) if s.cost_price is not None else None,
         })
 
-    images = VariantImage.objects.filter(variant_id__in=v_ids).order_by("sort_order")
+    images = VariantImage.objects.filter(variant_id__in=v_ids).order_by("sort_order", "id")
     images_by_variant = {}
     for img in images:
-        images_by_variant.setdefault(img.variant_id, []).append(img.image_url)
+        url = (img.image_url or "").strip()
+        if url and "example.com" not in url and url.startswith("http"):
+            images_by_variant.setdefault(img.variant_id, []).append(url)
 
     # Fetch variation attributes from variant_value_pivot
     attrs_by_variant = {}
@@ -519,10 +521,12 @@ def fetch_listing_variants_by_product_ids(product_ids):
     variants = ProductVariant.objects.filter(product_id__in=product_ids).order_by("sort_order")
     v_ids = [v.id for v in variants]
 
-    images = VariantImage.objects.filter(variant_id__in=v_ids).order_by("sort_order") if v_ids else []
+    images = VariantImage.objects.filter(variant_id__in=v_ids).order_by("sort_order", "id") if v_ids else []
     images_by_variant = {}
     for img in images:
-        images_by_variant.setdefault(img.variant_id, []).append(img.image_url)
+        url = (img.image_url or "").strip()
+        if url and "example.com" not in url and url.startswith("http"):
+            images_by_variant.setdefault(img.variant_id, []).append(url)
 
     res_map = {}
     for v in variants:
@@ -648,10 +652,12 @@ def fetch_admin_lean_products(product_ids):
     variants = ProductVariant.objects.filter(product_id__in=product_ids).order_by("sort_order")
     v_ids = [v.id for v in variants]
 
-    images = VariantImage.objects.filter(variant_id__in=v_ids).order_by("sort_order") if v_ids else []
+    images = VariantImage.objects.filter(variant_id__in=v_ids).order_by("sort_order", "id") if v_ids else []
     images_by_variant = {}
     for img in images:
-        images_by_variant.setdefault(img.variant_id, []).append(img.image_url)
+        url = (img.image_url or "").strip()
+        if url and "example.com" not in url and url.startswith("http"):
+            images_by_variant.setdefault(img.variant_id, []).append(url)
 
     variants_map = {}
     for v in variants:
