@@ -2,6 +2,7 @@ import math
 import json
 import csv
 import io
+import re
 from db.models import (
     Product, ProductVariant, VariantSize, VariantImage,
     ProductDescription, ProductInventory, ProductPolicy,
@@ -51,7 +52,7 @@ def to_list(val):
 def is_excluded_spec_key(key):
     if not key:
         return False
-    norm = re.sub(r'[^a-z0-9]', '', str(key).lower())
+    norm = "".join(c for c in str(key).lower() if c.isalnum())
     return (
         'color' in norm or
         'colour' in norm or
