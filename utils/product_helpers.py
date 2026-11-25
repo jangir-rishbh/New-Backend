@@ -317,6 +317,25 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
 
     cat_info = resolve_category_info(row)
 
+    # Format package weight nicely: e.g. 0.35 kg -> "350g", 1.2 kg -> "1.2 kg"
+    package_weight_str = None
+    if ship_meta and ship_meta.get("weight"):
+        try:
+            w_val = float(ship_meta["weight"])
+            if w_val > 0:
+                if w_val < 1.0:
+                    package_weight_str = f"{int(round(w_val * 1000))}g"
+                else:
+                    package_weight_str = f"{w_val:g} kg"
+        except Exception:
+            package_weight_str = None
+
+    country_of_origin = (
+        (desc_meta.get("country_of_origin") if desc_meta else None)
+        or (getattr(row, "country_of_origin", None) if hasattr(row, "country_of_origin") else None)
+        or "India"
+    )
+
     res = {
         "id": row.id,
         "name": row.name,
@@ -354,6 +373,8 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
         "specifications": specifications,
         "washCare": wash_care,
         "packageContents": package_contents,
+        "countryOfOrigin": country_of_origin,
+        "packageWeight": package_weight_str,
         "sku": inv_meta.get("sku") if inv_meta else None,
         "sizeMeasurements": size_measurements,
         "sizePricing": size_pricing,
@@ -373,6 +394,10 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
         desc_copy["wash_care"] = wash_care
         desc_copy["washCare"] = wash_care
         desc_copy["package_contents"] = package_contents
+        desc_copy["packageContents"] = package_contents
+        desc_copy["countryOfOrigin"] = country_of_origin
+        desc_copy["packageWeight"] = package_weight_str
+        res["descriptionDetails"] = desc_copy
         desc_copy["packageContents"] = package_contents
         res["descriptionDetails"] = desc_copy
 
@@ -482,7 +507,8 @@ def fetch_product_metadata_map(product_ids):
                 "full_description": d.full_description,
                 "wash_care": to_list(d.wash_care),
                 "package_contents": to_list(d.package_contents),
-                "specifications": to_spec_list(d.specifications),
+                "specifications": d.specifications,
+                "country_of_origin": getattr(d, "country_of_origin", "India"),
             }
         i = inventories.get(pid)
         if i:
