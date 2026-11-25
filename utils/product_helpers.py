@@ -51,34 +51,42 @@ def to_list(val):
 def to_spec_list(val):
     """
     Defensively converts specifications into a list of dicts: [{'key': ..., 'value': ...}]
+    Supports list of dicts, key-value dictionary, stringified JSON, or colon-delimited strings.
     """
     if not val:
         return []
     raw = val
     if isinstance(val, str):
         v = val.strip()
-        if not v or v == "[]":
+        if not v or v in ("[]", "{}"):
             return []
-        if v.startswith("[") and v.endswith("]"):
-            try:
-                raw = json.loads(v)
-            except Exception:
-                raw = []
-        else:
+        try:
+            raw = json.loads(v)
+        except Exception:
             raw = [v]
+
+    if isinstance(raw, dict):
+        return [
+            {"key": str(k).strip(), "value": str(v).strip()}
+            for k, v in raw.items()
+            if str(k).strip() and str(v).strip() and not str(k).startswith("_")
+        ]
+
     if not isinstance(raw, list):
-        if isinstance(raw, dict):
-            raw = [raw]
-        else:
-            return []
+        return []
 
     res = []
     for item in raw:
         if isinstance(item, dict):
-            k = item.get("key") or item.get("name") or ""
-            v = item.get("value") or ""
-            if k or v:
-                res.append({"key": str(k).strip(), "value": str(v).strip()})
+            if "key" in item or "name" in item:
+                k = item.get("key") or item.get("name") or ""
+                v = item.get("value") or ""
+                if (k or v) and not str(k).startswith("_"):
+                    res.append({"key": str(k).strip(), "value": str(v).strip()})
+            else:
+                for k, v in item.items():
+                    if k and v and not str(k).startswith("_"):
+                        res.append({"key": str(k).strip(), "value": str(v).strip()})
         elif isinstance(item, str):
             if ":" in item:
                 parts = item.split(":", 1)
@@ -227,36 +235,58 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
             formatted_variants.append(v_copy)
 
     # Clean description lists
-    highlights = to_list(desc_meta.get("highlights")) if desc_meta else []
-    raw_specifications = to_spec_list(desc_meta.get("specifications")) if desc_meta else []
-    wash_care = to_list(desc_meta.get("wash_care")) if desc_meta else []
-    package_contents = to_list(desc_meta.get("package_contents")) if desc_meta else []
+    highlights_raw = to_list(desc_meta.get("highlights")) if desc_meta else []
+    import re
+    highlights = []
+    for h_item in highlights_raw:
+        if "<li" in h_item:
+            matches = re.findall(r'<li[^>]*>(.*?)</li>', h_item, re.DOTALL | re.IGNORECASE)
+            for m in matches:
+                clean_m = m.strip()
+                if clean_m:
+                    highlights.append(clean_m)
+        else:
+            clean_h = h_item.strip()
+            if clean_h:
+                highlights.append(clean_h)
 
+    raw_specs_input = desc_meta.get("specifications") if desc_meta else None
     size_measurements = None
     size_pricing = None
     variant_size_pricing = None
-    specifications = []
-    for sp in raw_specifications:
-        if sp.get("key") == "_size_measurements":
+
+    parsed_spec_data = None
+    if isinstance(raw_specs_input, str):
+        s_trimmed = raw_specs_input.strip()
+        if s_trimmed.startswith("{") or s_trimmed.startswith("["):
             try:
-                v_str = sp.get("value") or ""
-                size_measurements = json.loads(v_str) if isinstance(v_str, str) else v_str
+                parsed_spec_data = json.loads(s_trimmed)
             except Exception:
-                size_measurements = None
-        elif sp.get("key") == "_size_pricing":
-            try:
-                v_str = sp.get("value") or ""
-                size_pricing = json.loads(v_str) if isinstance(v_str, str) else v_str
-            except Exception:
-                size_pricing = None
-        elif sp.get("key") == "_variant_size_pricing":
-            try:
-                v_str = sp.get("value") or ""
-                variant_size_pricing = json.loads(v_str) if isinstance(v_str, str) else v_str
-            except Exception:
-                variant_size_pricing = None
-        else:
-            specifications.append(sp)
+                parsed_spec_data = None
+    elif isinstance(raw_specs_input, (dict, list)):
+        parsed_spec_data = raw_specs_input
+
+    if isinstance(parsed_spec_data, dict):
+        size_measurements = parsed_spec_data.get("_size_measurements")
+        size_pricing = parsed_spec_data.get("_size_pricing")
+        variant_size_pricing = parsed_spec_data.get("_variant_size_pricing")
+    elif isinstance(parsed_spec_data, list):
+        for item in parsed_spec_data:
+            if isinstance(item, dict):
+                k = item.get("key") or item.get("name")
+                if k == "_size_measurements":
+                    val = item.get("value")
+                    size_measurements = json.loads(val) if isinstance(val, str) else val
+                elif k == "_size_pricing":
+                    val = item.get("value")
+                    size_pricing = json.loads(val) if isinstance(val, str) else val
+                elif k == "_variant_size_pricing":
+                    val = item.get("value")
+                    variant_size_pricing = json.loads(val) if isinstance(val, str) else val
+
+    specifications = to_spec_list(raw_specs_input)
+    wash_care = to_list(desc_meta.get("wash_care")) if desc_meta else []
+    package_contents = to_list(desc_meta.get("package_contents")) if desc_meta else []
 
     # Enrich variant sizes with size-specific pricing if present
     if formatted_variants:
