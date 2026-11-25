@@ -397,8 +397,8 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
         desc_copy["packageContents"] = package_contents
         desc_copy["countryOfOrigin"] = country_of_origin
         desc_copy["packageWeight"] = package_weight_str
-        res["descriptionDetails"] = desc_copy
-        desc_copy["packageContents"] = package_contents
+        desc_copy["shortDescription"] = desc_meta.get("short_description")
+        desc_copy["fullDescription"] = desc_meta.get("full_description")
         res["descriptionDetails"] = desc_copy
 
     if pol_meta:
