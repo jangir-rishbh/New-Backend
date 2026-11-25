@@ -48,10 +48,22 @@ def to_list(val):
         return [v]
     return [str(val).strip()] if str(val).strip() else []
 
+def is_excluded_spec_key(key):
+    if not key:
+        return False
+    norm = re.sub(r'[^a-z0-9]', '', str(key).lower())
+    return (
+        'color' in norm or
+        'colour' in norm or
+        'silhouette' in norm or
+        'silouette' in norm
+    )
+
 def to_spec_list(val):
     """
     Defensively converts specifications into a list of dicts: [{'key': ..., 'value': ...}]
     Supports list of dicts, key-value dictionary, stringified JSON, or colon-delimited strings.
+    Excludes internal attributes and colour/silhouette attributes.
     """
     if not val:
         return []
@@ -69,7 +81,7 @@ def to_spec_list(val):
         return [
             {"key": str(k).strip(), "value": str(v).strip()}
             for k, v in raw.items()
-            if str(k).strip() and str(v).strip() and not str(k).startswith("_")
+            if str(k).strip() and str(v).strip() and not str(k).startswith("_") and not is_excluded_spec_key(k)
         ]
 
     if not isinstance(raw, list):
@@ -81,18 +93,22 @@ def to_spec_list(val):
             if "key" in item or "name" in item:
                 k = item.get("key") or item.get("name") or ""
                 v = item.get("value") or ""
-                if (k or v) and not str(k).startswith("_"):
+                if (k or v) and not str(k).startswith("_") and not is_excluded_spec_key(k):
                     res.append({"key": str(k).strip(), "value": str(v).strip()})
             else:
                 for k, v in item.items():
-                    if k and v and not str(k).startswith("_"):
+                    if k and v and not str(k).startswith("_") and not is_excluded_spec_key(k):
                         res.append({"key": str(k).strip(), "value": str(v).strip()})
         elif isinstance(item, str):
             if ":" in item:
                 parts = item.split(":", 1)
-                res.append({"key": parts[0].strip(), "value": parts[1].strip()})
+                k = parts[0].strip()
+                v = parts[1].strip()
+                if not is_excluded_spec_key(k):
+                    res.append({"key": k, "value": v})
             elif item.strip():
-                res.append({"key": item.strip(), "value": ""})
+                if not is_excluded_spec_key(item.strip()):
+                    res.append({"key": item.strip(), "value": ""})
     return res
 
 _CATEGORY_CACHE = {}
