@@ -38,8 +38,8 @@ def attach_wishlist_products(items):
 class WishlistListView(APIView):
     permission_classes = [IsAuthenticatedCustom]
 
-    def get(self, request, user_id=None):
-        requested_uid = user_id or request.user.id
+    def get(self, request, user_id=None, pk=None):
+        requested_uid = user_id or pk or request.user.id
         if str(requested_uid) != str(request.user.id) and not getattr(request.user, "is_admin_flag", False):
             return Response({"success": False, "message": "Forbidden: Cannot access another user's wishlist."}, status=status.HTTP_403_FORBIDDEN)
 
@@ -78,11 +78,9 @@ class WishlistListView(APIView):
             "data": attached
         }, status=status.HTTP_201_CREATED)
 
-class WishlistItemDetailView(APIView):
-    permission_classes = [IsAuthenticatedCustom]
-
-    def delete(self, request, pk):
-        item = Wishlist.objects.filter(id=pk).first()
+    def delete(self, request, user_id=None, pk=None):
+        item_id = pk or user_id
+        item = Wishlist.objects.filter(id=item_id).first()
         if not item:
             return Response({"success": False, "message": "Wishlist item not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -91,4 +89,7 @@ class WishlistItemDetailView(APIView):
 
         item.delete()
         return Response({"success": True, "message": "Removed from wishlist successfully."}, status=status.HTTP_200_OK)
+
+class WishlistItemDetailView(WishlistListView):
+    pass
 

@@ -69,8 +69,8 @@ def attach_cart_products(cart_items):
 class CartListView(APIView):
     permission_classes = [IsAuthenticatedCustom]
 
-    def get(self, request, user_id=None):
-        requested_uid = user_id
+    def get(self, request, user_id=None, pk=None):
+        requested_uid = user_id or pk
         if not requested_uid:
             requested_uid = request.user.id
 
@@ -103,11 +103,9 @@ class CartListView(APIView):
             data = {"id": new_item.id, "user_id": new_item.user_id, "variant_id": new_item.variant_id, "quantity": new_item.quantity}
             return Response({"success": True, "data": data}, status=status.HTTP_201_CREATED)
 
-class CartItemDetailView(APIView):
-    permission_classes = [IsAuthenticatedCustom]
-
-    def put(self, request, pk):
-        item = Cart.objects.filter(id=pk).first()
+    def put(self, request, user_id=None, pk=None):
+        item_id = pk or user_id
+        item = Cart.objects.filter(id=item_id).first()
         if not item:
             return Response({"success": False, "message": "Cart item not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -126,8 +124,9 @@ class CartItemDetailView(APIView):
             "data": {"id": item.id, "user_id": item.user_id, "variant_id": item.variant_id, "quantity": item.quantity}
         }, status=status.HTTP_200_OK)
 
-    def delete(self, request, pk):
-        item = Cart.objects.filter(id=pk).first()
+    def delete(self, request, user_id=None, pk=None):
+        item_id = pk or user_id
+        item = Cart.objects.filter(id=item_id).first()
         if not item:
             return Response({"success": False, "message": "Cart item not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -136,4 +135,7 @@ class CartItemDetailView(APIView):
 
         item.delete()
         return Response({"success": True, "message": "Item removed from cart successfully."}, status=status.HTTP_200_OK)
+
+class CartItemDetailView(CartListView):
+    pass
 
