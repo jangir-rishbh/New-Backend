@@ -204,13 +204,21 @@ class CartListView(APIView):
             except Exception:
                 pass
 
-        # Existing check matching user + variant AND exact size
+        # Existing check matching user + variant AND exact size AND exact color
         qs = Cart.objects.filter(user_id=effective_uid, variant_id=variant_id)
         if size:
-            existing_item = qs.filter(size__iexact=size).first()
+            qs = qs.filter(size__iexact=size)
         else:
             from django.db.models import Q
-            existing_item = qs.filter(Q(size__isnull=True) | Q(size="")).first()
+            qs = qs.filter(Q(size__isnull=True) | Q(size=""))
+
+        if color:
+            qs = qs.filter(color__iexact=color)
+        else:
+            from django.db.models import Q
+            qs = qs.filter(Q(color__isnull=True) | Q(color=""))
+
+        existing_item = qs.first()
 
         if existing_item:
             existing_item.quantity += quantity
