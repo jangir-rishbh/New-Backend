@@ -129,9 +129,12 @@ def attach_cart_products(cart_items):
         v_data["stock"] = effective_stock
         v_data["is_out_of_stock"] = is_out_of_stock
 
+        product_id = v_data.get("product_id") or (v_data.get("products") or {}).get("id")
+
         res.append({
             "id": item.id,
             "user_id": item.user_id,
+            "product_id": product_id,
             "variant_id": item.variant_id,
             "quantity": item.quantity,
             "stock": effective_stock,

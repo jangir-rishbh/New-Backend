@@ -6,6 +6,7 @@ class Wishlist(models.Model):
     product = models.ForeignKey(
         'db.Product', on_delete=models.CASCADE, db_column='product_id', related_name='wishlist_items'
     )
+    product_data = models.JSONField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
