@@ -273,6 +273,9 @@ CREATE TABLE IF NOT EXISTS cart (
     user_id INTEGER NOT NULL,
     variant_id INTEGER REFERENCES product_variants(id) ON DELETE CASCADE,
     quantity INTEGER DEFAULT 1,
+    size TEXT,
+    color TEXT,
+    product_data JSON,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 

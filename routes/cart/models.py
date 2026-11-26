@@ -8,6 +8,9 @@ class Cart(models.Model):
         db_column='variant_id', related_name='cart_items'
     )
     quantity = models.IntegerField(default=1)
+    size = models.TextField(null=True, blank=True)
+    color = models.TextField(null=True, blank=True)
+    product_data = models.JSONField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -16,4 +19,4 @@ class Cart(models.Model):
         managed = False
 
     def __str__(self):
-        return f"CartItem #{self.id} (user={self.user_id}, variant={self.variant_id}, qty={self.quantity})"
+        return f"CartItem #{self.id} (user={self.user_id}, variant={self.variant_id}, size={self.size}, color={self.color}, qty={self.quantity})"

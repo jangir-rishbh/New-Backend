@@ -14,6 +14,32 @@ def attach_cart_products(cart_items):
     for img in images_qs:
         images_by_variant.setdefault(img.variant_id, []).append(img.image_url)
 
+    # Variation attributes map (Colour, Color, etc.)
+    attrs_by_variant = {}
+    if variant_ids:
+        try:
+            from db.models import VariantValuePivot
+            pivots = VariantValuePivot.objects.filter(variant_id__in=variant_ids).select_related("variable_value__variable")
+            for p in pivots:
+                if p.variable_value and p.variable_value.variable:
+                    var_name = p.variable_value.variable.name
+                    val_label = p.variable_value.label
+                    if var_name and val_label:
+                        attrs_by_variant.setdefault(p.variant_id, {})[var_name] = val_label
+        except Exception:
+            pass
+
+    # Variation sizes map
+    sizes_by_variant = {}
+    if variant_ids:
+        try:
+            from db.models import VariantSize
+            sizes = VariantSize.objects.filter(variant_id__in=variant_ids)
+            for s in sizes:
+                sizes_by_variant.setdefault(s.variant_id, []).append(s.size_name)
+        except Exception:
+            pass
+
     variant_map = {}
     for v in variants:
         imgs = images_by_variant.get(v.id, [])
@@ -41,6 +67,11 @@ def attach_cart_products(cart_items):
                 "status": prod.status,
             }
 
+        v_attrs = attrs_by_variant.get(v.id, {})
+        v_color = v_attrs.get("Colour") or v_attrs.get("Color") or v_attrs.get("colour")
+        v_sizes = sizes_by_variant.get(v.id, [])
+        default_size = v_sizes[0] if len(v_sizes) == 1 else None
+
         variant_map[v.id] = {
             "id": v.id,
             "product_id": v.product_id,
@@ -49,17 +80,39 @@ def attach_cart_products(cart_items):
             "stock": v.stock,
             "image": imgs[0] if imgs else None,
             "images": imgs,
+            "color": v_color,
+            "size": default_size,
+            "selectedColor": v_color,
+            "selectedSize": default_size,
+            "attributes": v_attrs,
             "products": norm_prod,
         }
 
     res = []
     for item in cart_items:
-        v_data = variant_map.get(item.variant_id)
+        v_data = dict(variant_map.get(item.variant_id) or {})
+
+        # Color resolution: item.color -> v_data.color
+        color = getattr(item, "color", None) or v_data.get("color")
+        # Size resolution: item.size -> v_data.size
+        size = getattr(item, "size", None) or v_data.get("size")
+
+        v_data["color"] = color
+        v_data["size"] = size
+        v_data["selectedColor"] = color
+        v_data["selectedSize"] = size
+
         res.append({
             "id": item.id,
             "user_id": item.user_id,
             "variant_id": item.variant_id,
             "quantity": item.quantity,
+            "color": color,
+            "size": size,
+            "selected_color": color,
+            "selected_size": size,
+            "selectedColor": color,
+            "selectedSize": size,
             "created_at": item.created_at.isoformat() if hasattr(item.created_at, "isoformat") else str(item.created_at),
             "variant": v_data,
             "product": v_data.get("products") if v_data else None,
@@ -86,21 +139,65 @@ class CartListView(APIView):
         user_id = body.get("userId")
         variant_id = body.get("variantId")
         quantity = int(body.get("quantity", 1))
+        product = body.get("product") or {}
 
         effective_uid = request.user.id if not getattr(request.user, "is_admin_flag", False) else (user_id or request.user.id)
 
         if not effective_uid or not variant_id:
             return Response({"success": False, "message": "User ID and Variant ID are required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        existing = Cart.objects.filter(user_id=effective_uid, variant_id=variant_id).first()
-        if existing:
-            existing.quantity += quantity
-            existing.save()
-            data = {"id": existing.id, "user_id": existing.user_id, "variant_id": existing.variant_id, "quantity": existing.quantity}
+        size = body.get("size") or body.get("selectedSize") or product.get("selectedSize") or product.get("size") or None
+        color = body.get("color") or body.get("selectedColor") or product.get("selectedColor") or product.get("color") or None
+
+        # Fallback to variant's color from VariantValuePivot if not provided
+        if not color:
+            try:
+                from db.models import VariantValuePivot
+                pivot = VariantValuePivot.objects.filter(variant_id=variant_id).select_related("variable_value__variable").first()
+                if pivot and pivot.variable_value:
+                    color = pivot.variable_value.label
+            except Exception:
+                pass
+
+        # Existing check matching variant AND size
+        existing = Cart.objects.filter(user_id=effective_uid, variant_id=variant_id)
+        if size:
+            existing = existing.filter(size=size)
+        existing_item = existing.first()
+
+        if existing_item:
+            existing_item.quantity += quantity
+            if size and not existing_item.size:
+                existing_item.size = size
+            if color and not existing_item.color:
+                existing_item.color = color
+            existing_item.save()
+            data = {
+                "id": existing_item.id,
+                "user_id": existing_item.user_id,
+                "variant_id": existing_item.variant_id,
+                "quantity": existing_item.quantity,
+                "size": existing_item.size,
+                "color": existing_item.color,
+            }
             return Response({"success": True, "data": data}, status=status.HTTP_200_OK)
         else:
-            new_item = Cart.objects.create(user_id=effective_uid, variant_id=variant_id, quantity=quantity)
-            data = {"id": new_item.id, "user_id": new_item.user_id, "variant_id": new_item.variant_id, "quantity": new_item.quantity}
+            new_item = Cart.objects.create(
+                user_id=effective_uid,
+                variant_id=variant_id,
+                quantity=quantity,
+                size=size,
+                color=color,
+                product_data=product if isinstance(product, dict) else None
+            )
+            data = {
+                "id": new_item.id,
+                "user_id": new_item.user_id,
+                "variant_id": new_item.variant_id,
+                "quantity": new_item.quantity,
+                "size": new_item.size,
+                "color": new_item.color,
+            }
             return Response({"success": True, "data": data}, status=status.HTTP_201_CREATED)
 
     def put(self, request, user_id=None, pk=None):
@@ -121,7 +218,14 @@ class CartListView(APIView):
         item.save()
         return Response({
             "success": True,
-            "data": {"id": item.id, "user_id": item.user_id, "variant_id": item.variant_id, "quantity": item.quantity}
+            "data": {
+                "id": item.id,
+                "user_id": item.user_id,
+                "variant_id": item.variant_id,
+                "quantity": item.quantity,
+                "size": item.size,
+                "color": item.color,
+            }
         }, status=status.HTTP_200_OK)
 
     def delete(self, request, user_id=None, pk=None):
@@ -138,4 +242,3 @@ class CartListView(APIView):
 
 class CartItemDetailView(CartListView):
     pass
-
