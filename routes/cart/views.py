@@ -29,14 +29,17 @@ def attach_cart_products(cart_items):
         except Exception:
             pass
 
-    # Variation sizes map
+    # Variation sizes map & exact stock lookup by (variant_id, size_name.lower())
     sizes_by_variant = {}
+    size_stock_map = {}
     if variant_ids:
         try:
             from db.models import VariantSize
             sizes = VariantSize.objects.filter(variant_id__in=variant_ids)
             for s in sizes:
-                sizes_by_variant.setdefault(s.variant_id, []).append(s.size_name)
+                s_name = (s.size_name or "").strip()
+                sizes_by_variant.setdefault(s.variant_id, []).append(s_name)
+                size_stock_map[(s.variant_id, s_name.lower())] = int(s.stock if s.stock is not None else 0)
         except Exception:
             pass
 
@@ -97,16 +100,42 @@ def attach_cart_products(cart_items):
         # Size resolution: item.size -> v_data.size
         size = getattr(item, "size", None) or v_data.get("size")
 
+        # Color variant stock
+        variant_stock = int(v_data.get("stock") if v_data.get("stock") is not None else 0)
+
+        # Exact stock for chosen size
+        effective_stock = variant_stock
+        if size:
+            clean_size = str(size).strip().lower()
+            key = (item.variant_id, clean_size)
+            if key in size_stock_map:
+                effective_stock = size_stock_map[key]
+
+        # If color variant is completely out of stock, effective stock is 0
+        if variant_stock <= 0:
+            effective_stock = 0
+
+        # Check product status
+        prod_obj = v_data.get("products")
+        if prod_obj and prod_obj.get("status") in ["draft", "archived", "inactive"]:
+            effective_stock = 0
+
+        is_out_of_stock = effective_stock <= 0
+
         v_data["color"] = color
         v_data["size"] = size
         v_data["selectedColor"] = color
         v_data["selectedSize"] = size
+        v_data["stock"] = effective_stock
+        v_data["is_out_of_stock"] = is_out_of_stock
 
         res.append({
             "id": item.id,
             "user_id": item.user_id,
             "variant_id": item.variant_id,
             "quantity": item.quantity,
+            "stock": effective_stock,
+            "is_out_of_stock": is_out_of_stock,
             "color": color,
             "size": size,
             "selected_color": color,
