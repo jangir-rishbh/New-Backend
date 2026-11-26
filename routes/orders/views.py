@@ -175,6 +175,24 @@ class OrderCreateView(APIView):
             order.notes = notes
             order.save(update_fields=["notes"])
 
+        # Clean up purchased items from user's Cart in database
+        try:
+            from db.models import Cart
+            cart_item_ids = [it.get("cartItemId") or it.get("cart_item_id") for it in items if (it.get("cartItemId") or it.get("cart_item_id"))]
+            if cart_item_ids:
+                Cart.objects.filter(id__in=cart_item_ids, user_id=effective_uid).delete()
+            else:
+                for it in items:
+                    v_id = it.get("variantId") or it.get("variant_id") or it.get("id")
+                    s_name = it.get("selectedSize") or it.get("size") or it.get("sizeName")
+                    if v_id:
+                        qs_del = Cart.objects.filter(user_id=effective_uid, variant_id=v_id)
+                        if s_name:
+                            qs_del = qs_del.filter(size__iexact=str(s_name).strip())
+                        qs_del.delete()
+        except Exception as cart_del_err:
+            print("Cart cleanup error on order creation:", cart_del_err)
+
         # Invalidate caches for affected products & catalog
         for pid in affected_product_ids:
             try:
