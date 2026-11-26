@@ -94,11 +94,19 @@ def attach_cart_products(cart_items):
     res = []
     for item in cart_items:
         v_data = dict(variant_map.get(item.variant_id) or {})
+        v_sizes = sizes_by_variant.get(item.variant_id, [])
 
-        # Color resolution: item.color -> v_data.color
-        color = getattr(item, "color", None) or v_data.get("color")
-        # Size resolution: item.size -> v_data.size
-        size = getattr(item, "size", None) or v_data.get("size")
+        prod_data = getattr(item, "product_data", None)
+        if not isinstance(prod_data, dict):
+            prod_data = {}
+
+        # Color resolution: item.color -> v_data.color -> prod_data
+        color = getattr(item, "color", None) or v_data.get("color") or prod_data.get("selectedColor") or prod_data.get("color")
+
+        # Size resolution: item.size -> prod_data -> v_data.size -> default if only 1 size
+        size = getattr(item, "size", None) or prod_data.get("selectedSize") or prod_data.get("size") or v_data.get("size")
+        if not size and v_sizes and len(v_sizes) == 1:
+            size = v_sizes[0]
 
         # Color variant stock
         variant_stock = int(v_data.get("stock") if v_data.get("stock") is not None else 0)
@@ -181,6 +189,11 @@ class CartListView(APIView):
         size = body.get("size") or body.get("selectedSize") or product.get("selectedSize") or product.get("size") or None
         color = body.get("color") or body.get("selectedColor") or product.get("selectedColor") or product.get("color") or None
 
+        if size:
+            size = str(size).strip()
+        if color:
+            color = str(color).strip()
+
         # Fallback to variant's color from VariantValuePivot if not provided
         if not color:
             try:
@@ -191,11 +204,13 @@ class CartListView(APIView):
             except Exception:
                 pass
 
-        # Existing check matching variant AND size
-        existing = Cart.objects.filter(user_id=effective_uid, variant_id=variant_id)
+        # Existing check matching user + variant AND exact size
+        qs = Cart.objects.filter(user_id=effective_uid, variant_id=variant_id)
         if size:
-            existing = existing.filter(size=size)
-        existing_item = existing.first()
+            existing_item = qs.filter(size__iexact=size).first()
+        else:
+            from django.db.models import Q
+            existing_item = qs.filter(Q(size__isnull=True) | Q(size="")).first()
 
         if existing_item:
             existing_item.quantity += quantity
@@ -204,14 +219,7 @@ class CartListView(APIView):
             if color and not existing_item.color:
                 existing_item.color = color
             existing_item.save()
-            data = {
-                "id": existing_item.id,
-                "user_id": existing_item.user_id,
-                "variant_id": existing_item.variant_id,
-                "quantity": existing_item.quantity,
-                "size": existing_item.size,
-                "color": existing_item.color,
-            }
+            data = attach_cart_products([existing_item])[0]
             return Response({"success": True, "data": data}, status=status.HTTP_200_OK)
         else:
             new_item = Cart.objects.create(
@@ -222,14 +230,7 @@ class CartListView(APIView):
                 color=color,
                 product_data=product if isinstance(product, dict) else None
             )
-            data = {
-                "id": new_item.id,
-                "user_id": new_item.user_id,
-                "variant_id": new_item.variant_id,
-                "quantity": new_item.quantity,
-                "size": new_item.size,
-                "color": new_item.color,
-            }
+            data = attach_cart_products([new_item])[0]
             return Response({"success": True, "data": data}, status=status.HTTP_201_CREATED)
 
     def put(self, request, user_id=None, pk=None):
