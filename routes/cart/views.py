@@ -243,11 +243,17 @@ class CartListView(APIView):
 
     def put(self, request, user_id=None, pk=None):
         item_id = pk or user_id
+        effective_uid = request.user.id
+        is_admin = getattr(request.user, "is_admin_flag", False)
+
         item = Cart.objects.filter(id=item_id).first()
+        if not item and effective_uid:
+            item = Cart.objects.filter(user_id=effective_uid, variant_id=item_id).first()
+
         if not item:
             return Response({"success": False, "message": "Cart item not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        if str(item.user_id) != str(request.user.id) and not getattr(request.user, "is_admin_flag", False):
+        if str(item.user_id) != str(request.user.id) and not is_admin:
             return Response({"success": False, "message": "Forbidden: Cannot modify another user's cart item."}, status=status.HTTP_403_FORBIDDEN)
 
         quantity = int(request.data.get("quantity", 1))
@@ -271,11 +277,18 @@ class CartListView(APIView):
 
     def delete(self, request, user_id=None, pk=None):
         item_id = pk or user_id
-        item = Cart.objects.filter(id=item_id).first()
-        if not item:
-            return Response({"success": False, "message": "Cart item not found."}, status=status.HTTP_404_NOT_FOUND)
+        effective_uid = request.user.id
+        is_admin = getattr(request.user, "is_admin_flag", False)
 
-        if str(item.user_id) != str(request.user.id) and not getattr(request.user, "is_admin_flag", False):
+        item = Cart.objects.filter(id=item_id).first()
+        if not item and effective_uid:
+            item = Cart.objects.filter(user_id=effective_uid, variant_id=item_id).first()
+
+        if not item:
+            # Idempotent delete: If already deleted or not found, it is successfully removed
+            return Response({"success": True, "message": "Item removed from cart successfully."}, status=status.HTTP_200_OK)
+
+        if str(item.user_id) != str(request.user.id) and not is_admin:
             return Response({"success": False, "message": "Forbidden: Cannot delete another user's cart item."}, status=status.HTTP_403_FORBIDDEN)
 
         item.delete()
