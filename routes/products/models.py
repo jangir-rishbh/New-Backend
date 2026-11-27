@@ -157,23 +157,6 @@ class ProductShipping(models.Model):
         managed = False
 
 
-class ProductTax(models.Model):
-    id = models.BigAutoField(primary_key=True)
-    product = models.OneToOneField(
-        Product, on_delete=models.CASCADE, db_column='product_id', related_name='tax'
-    )
-    tax_class = models.TextField(default='standard')
-    gst_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0.00)
-    hsn_code = models.TextField(null=True, blank=True)
-    tax_included = models.BooleanField(default=False)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        app_label = 'db'
-        db_table = 'product_tax'
-        managed = False
-
-
 class ProductFilter(models.Model):
     id = models.BigAutoField(primary_key=True)
     product = models.OneToOneField(

@@ -34,7 +34,6 @@ from routes.products.models import (
     ProductInventory,
     ProductPolicy,
     ProductShipping,
-    ProductTax,
     ProductFilter,
     Variable,
     VariableValue,
@@ -80,7 +79,6 @@ __all__ = [
     "ProductInventory",
     "ProductPolicy",
     "ProductShipping",
-    "ProductTax",
     "ProductFilter",
     # Variables
     "Variable",

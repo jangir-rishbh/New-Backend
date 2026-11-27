@@ -10,7 +10,7 @@ from middlewares.require_admin import IsAdminUserStrict
 from db.models import (
     Category, Product, ProductVariant, VariantSize, VariantImage,
     ProductDescription, ProductInventory, ProductPolicy,
-    ProductShipping, ProductTax, ProductFilter,
+    ProductShipping, ProductFilter,
     Variable, VariableValue, OrderItem, Cart
 )
 from utils.product_helpers import (
@@ -265,20 +265,6 @@ def save_product_metadata(product, body):
         if "fragile" in ship_in:
             s.fragile = bool(ship_in["fragile"])
         s.save()
-
-    # 5. ProductTax
-    tax_in = body.get("tax") or {}
-    if tax_in:
-        t, _ = ProductTax.objects.get_or_create(product=product)
-        if "taxClass" in tax_in or "tax_class" in tax_in:
-            t.tax_class = str(tax_in.get("taxClass") or tax_in.get("tax_class") or "standard").strip()
-        if "gstRate" in tax_in or "gst_rate" in tax_in:
-            t.gst_rate = parse_decimal(tax_in.get("gstRate") or tax_in.get("gst_rate"), default=0.0)
-        if "hsnCode" in tax_in or "hsn_code" in tax_in:
-            t.hsn_code = str(tax_in.get("hsnCode") or tax_in.get("hsn_code") or "").strip() or None
-        if "taxIncludedInPrice" in tax_in or "tax_included" in tax_in:
-            t.tax_included = bool(tax_in.get("taxIncludedInPrice") if "taxIncludedInPrice" in tax_in else tax_in.get("tax_included"))
-        t.save()
 
     # 7. ProductFilter
     filt_in = body.get("filters") or {}

@@ -6,7 +6,7 @@ import re
 from db.models import (
     Product, ProductVariant, VariantSize, VariantImage,
     ProductDescription, ProductInventory, ProductPolicy,
-    ProductShipping, ProductTax, ProductFilter
+    ProductShipping, ProductFilter
 )
 
 def to_list(val):
@@ -510,7 +510,6 @@ def fetch_product_metadata_map(product_ids):
     inventories = {i.product_id: i for i in ProductInventory.objects.filter(product_id__in=product_ids)}
     policies = {p.product_id: p for p in ProductPolicy.objects.filter(product_id__in=product_ids)}
     shipping = {s.product_id: s for s in ProductShipping.objects.filter(product_id__in=product_ids)}
-    tax = {t.product_id: t for t in ProductTax.objects.filter(product_id__in=product_ids)}
     filters = {f.product_id: f for f in ProductFilter.objects.filter(product_id__in=product_ids)}
 
     res_map = {}
@@ -555,14 +554,6 @@ def fetch_product_metadata_map(product_ids):
                 "shipping_class": s.shipping_class,
                 "package_type": s.package_type,
                 "fragile": s.fragile,
-            }
-        t = tax.get(pid)
-        if t:
-            meta["tax"] = {
-                "tax_class": t.tax_class,
-                "gst_rate": float(t.gst_rate) if t.gst_rate else 0.0,
-                "hsn_code": t.hsn_code,
-                "tax_included": t.tax_included,
             }
         f = filters.get(pid)
         if f:
