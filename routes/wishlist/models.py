@@ -6,6 +6,12 @@ class Wishlist(models.Model):
     product = models.ForeignKey(
         'db.Product', on_delete=models.CASCADE, db_column='product_id', related_name='wishlist_items'
     )
+    variant = models.ForeignKey(
+        'db.ProductVariant', on_delete=models.SET_NULL, null=True, blank=True,
+        db_column='variant_id', related_name='wishlist_items'
+    )
+    color = models.TextField(null=True, blank=True)
+    size = models.TextField(null=True, blank=True)
     product_data = models.JSONField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -15,4 +21,4 @@ class Wishlist(models.Model):
         managed = False
 
     def __str__(self):
-        return f"WishlistItem #{self.id} (user={self.user_id}, product={self.product_id})"
+        return f"WishlistItem #{self.id} (user={self.user_id}, product={self.product_id}, color={self.color})"
