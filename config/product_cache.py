@@ -409,3 +409,12 @@ def get_cache_key_stats():
         return counts
     except Exception:
         return {"total": 0, "products": 0, "listings": 0, "categories": 0, "system": 0}
+
+def invalidate_user_orders_cache(user_id):
+    if not user_id or getattr(redis_client, "is_noop", False):
+        return
+    try:
+        redis_client.delete(f"user:orders:{user_id}")
+    except Exception as err:
+        print(f"[Cache Invalidate Orders Warning]: {err}")
+

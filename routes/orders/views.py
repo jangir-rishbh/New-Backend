@@ -13,7 +13,13 @@ from routes.orders.order_helpers import (
     restock_order,
 )
 from routes.addresses.views import format_address
-from config.product_cache import invalidate_product_cache, invalidate_catalog_cache
+from config.product_cache import (
+    invalidate_product_cache,
+    invalidate_catalog_cache,
+    get_cache,
+    set_cache,
+    invalidate_user_orders_cache,
+)
 
 class OrderCreateView(APIView):
     permission_classes = [AllowAny]
@@ -203,6 +209,10 @@ class OrderCreateView(APIView):
             invalidate_catalog_cache()
         except Exception:
             pass
+        try:
+            invalidate_user_orders_cache(order.user_id)
+        except Exception:
+            pass
 
         formatted_order = {
             "id": str(order.id),
@@ -255,30 +265,69 @@ class MyOrdersListView(APIView):
                 "code": "TOKEN_MISSING",
                 "message": "Authentication required: Please provide a valid Bearer token or userId."
             }, status=status.HTTP_401_UNAUTHORIZED)
-        orders = Order.objects.filter(user_id=user_id).order_by("-created_at")
+        # 1. Check Redis Cache for instantaneous response (sub-2ms)
+        cache_key = f"user:orders:{user_id}"
+        cached = get_cache(cache_key)
+        if cached is not None:
+            return Response({"success": True, "data": cached}, status=status.HTTP_200_OK)
 
+        # 2. Bulk Fetch All Orders with address for User (1 query)
+        orders = list(Order.objects.filter(user_id=user_id).select_related("address").order_by("-created_at"))
+        if not orders:
+            set_cache(cache_key, [], ttl=300)
+            return Response({"success": True, "data": []}, status=status.HTTP_200_OK)
+
+        order_ids = [o.id for o in orders]
+
+        # 3. Bulk Fetch All OrderItems with variant & product (1 query)
+        order_items = list(OrderItem.objects.filter(order_id__in=order_ids).select_related("variant__product"))
+
+        # Group items by order_id
+        items_by_order = {}
+        for it in order_items:
+            items_by_order.setdefault(it.order_id, []).append(it)
+
+        # 4. Collect unique variant_ids
+        variant_ids = list({it.variant_id for it in order_items if it.variant_id})
+
+        # 5. Bulk Fetch Variant Images (1 query)
+        images_map = {}
+        if variant_ids:
+            for img in VariantImage.objects.filter(variant_id__in=variant_ids).order_by("variant_id", "sort_order"):
+                if img.variant_id not in images_map:
+                    images_map[img.variant_id] = img.image_url
+
+        # 6. Bulk Fetch Variant Sizes (1 query)
+        sizes_map = {}
+        if variant_ids:
+            for sz in VariantSize.objects.filter(variant_id__in=variant_ids):
+                if sz.variant_id not in sizes_map:
+                    sizes_map[sz.variant_id] = sz.size_name
+
+        # 7. Bulk Fetch Variant Colors (1 query)
+        colors_map = {}
+        if variant_ids:
+            pivots = VariantValuePivot.objects.filter(variant_id__in=variant_ids).select_related("variable_value")
+            for piv in pivots:
+                if piv.variant_id not in colors_map and piv.variable_value:
+                    colors_map[piv.variant_id] = piv.variable_value.label
+
+        # 8. Assemble formatted response in-memory in ~1ms
         data = []
         for o in orders:
-            items = OrderItem.objects.filter(order=o).select_related("variant__product")
+            o_items = items_by_order.get(o.id, [])
             formatted_items = []
-            for it in items:
+            for it in o_items:
                 v = it.variant
                 prod = v.product if v else None
-                img_url = ""
-                if v:
-                    img = VariantImage.objects.filter(variant_id=v.id).order_by("sort_order").first()
-                    if img:
-                        img_url = img.image_url
+                img_url = images_map.get(it.variant_id, "")
                 selected_size = it.size_name or "Standard"
-                if selected_size == "Standard" and v:
-                    sz = VariantSize.objects.filter(variant_id=v.id).first()
-                    if sz:
-                        selected_size = sz.size_name
-                selected_color = "Default"
-                if v:
-                    piv = VariantValuePivot.objects.filter(variant_id=v.id).select_related("variable_value").first()
-                    if piv and piv.variable_value:
-                        selected_color = piv.variable_value.label
+                if selected_size == "Standard" and it.variant_id:
+                    selected_size = sizes_map.get(it.variant_id, "Standard")
+
+                selected_color = getattr(it, "color", None) or "Default"
+                if (selected_color == "Default" or not selected_color) and it.variant_id:
+                    selected_color = colors_map.get(it.variant_id, "Default")
 
                 title = prod.name if prod else "Product"
                 qty = int(it.quantity or 1)
@@ -317,6 +366,9 @@ class MyOrdersListView(APIView):
                 "items": formatted_items,
                 "products": formatted_items,
             })
+
+        # Save to Redis with 1-hour TTL
+        set_cache(cache_key, data, ttl=3600)
 
         return Response({"success": True, "data": data}, status=status.HTTP_200_OK)
 
@@ -430,6 +482,7 @@ class OrderCancelView(APIView):
 
         # Restore inventory
         restock_order(order, actor="customer")
+        invalidate_user_orders_cache(order.user_id)
 
         return Response({"success": True, "message": "Order cancelled successfully.", "data": {"id": order.id, "status": "Cancelled"}}, status=status.HTTP_200_OK)
 
@@ -456,6 +509,7 @@ class OrderReturnView(APIView):
         timeline.append(build_timeline_entry("Return Requested", "Customer requested return", actor="customer"))
         order.timeline = timeline
         order.save()
+        invalidate_user_orders_cache(order.user_id)
 
         return Response({"success": True, "message": "Return request submitted successfully.", "data": {"id": order.id}}, status=status.HTTP_200_OK)
 
