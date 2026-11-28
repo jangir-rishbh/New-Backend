@@ -353,10 +353,22 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
         or "India"
     )
 
+    root_slug = (cat_info.get("rootCategorySlug") or "men").lower()
+    raw_subcat_slug = (cat_info.get("categorySlug") or "collection").lower()
+    if raw_subcat_slug.startswith(f"{root_slug}-"):
+        clean_subcat_slug = raw_subcat_slug[len(root_slug) + 1:]
+    else:
+        clean_subcat_slug = raw_subcat_slug
+
+    prod_slug = row.slug or f"product-{row.id}"
+    canonical_url = f"/{root_slug}/{clean_subcat_slug}/{prod_slug}"
+
     res = {
         "id": row.id,
         "name": row.name,
         "title": row.name,  # provide title alias for storefront compatibility
+        "url": canonical_url,
+        "canonicalUrl": canonical_url,
         "description": desc_meta.get("full_description") if desc_meta else (getattr(row, "description", "") or ""),
         "categoryId": cat_info["categoryId"],
         "categoryName": cat_info["categoryName"],

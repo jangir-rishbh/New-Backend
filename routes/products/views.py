@@ -201,12 +201,16 @@ class ProductDetailView(APIView):
 
     def get(self, request, pk):
         start_time = time.time()
-        try:
-            product_id = int(pk)
-        except ValueError:
-            return Response({"success": False, "message": "Invalid product id."}, status=status.HTTP_400_BAD_REQUEST)
+        identifier = str(pk).strip()
+        is_numeric = identifier.isdigit()
 
-        cache_key = KEYS.productDetail(product_id)
+        if is_numeric:
+            product_id = int(identifier)
+            cache_key = KEYS.productDetail(product_id)
+        else:
+            product_id = None
+            product_slug = identifier
+            cache_key = f"product:slug:{product_slug}"
 
         # 1. Try Redis cache
         cached = get_cache(cache_key)
@@ -219,30 +223,36 @@ class ProductDetailView(APIView):
                         if isinstance(var, dict) and not isinstance(var.get("attributes"), dict):
                             var["attributes"] = {}
             resp_time = (time.time() - start_time) * 1000
+            resolved_id = cached.get("data", {}).get("id") or product_id
             record_cache_activity(
                 event_type="HIT",
-                product_id=product_id,
+                product_id=resolved_id,
                 product_name=cached.get("data", {}).get("name"),
-                endpoint=f"/api/products/{product_id}",
+                endpoint=f"/api/products/{identifier}",
                 response_time_ms=resp_time,
                 status="cached"
             )
             return Response(cached, status=status.HTTP_200_OK)
 
         # 2. Fetch from DB
-        product = Product.objects.filter(id=product_id).first()
+        if is_numeric:
+            product = Product.objects.filter(id=product_id).first()
+        else:
+            product = Product.objects.filter(slug=product_slug).first()
+
         if not product:
             resp_time = (time.time() - start_time) * 1000
             record_cache_activity(
                 event_type="MISS",
                 product_id=product_id,
-                endpoint=f"/api/products/{product_id}",
+                endpoint=f"/api/products/{identifier}",
                 response_time_ms=resp_time,
                 status="db_not_found",
                 details="Product not found"
             )
             return Response({"success": False, "message": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        product_id = product.id
         variants_map = fetch_variants_by_product_ids([product.id])
         metadata_map = fetch_product_metadata_map([product.id])
 
@@ -259,14 +269,16 @@ class ProductDetailView(APIView):
 
         settings_cache = get_cache_settings()
         ttl = settings_cache.get("productDetails", 86400)
-        set_cache(cache_key, response_body, ttl=ttl)
+        set_cache(KEYS.productDetail(product.id), response_body, ttl=ttl)
+        if product.slug:
+            set_cache(f"product:slug:{product.slug}", response_body, ttl=ttl)
 
         resp_time = (time.time() - start_time) * 1000
         record_cache_activity(
             event_type="MISS",
-            product_id=product_id,
+            product_id=product.id,
             product_name=product.name,
-            endpoint=f"/api/products/{product_id}",
+            endpoint=f"/api/products/{identifier}",
             response_time_ms=resp_time,
             status="db_success"
         )
