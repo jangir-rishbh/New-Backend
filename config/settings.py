@@ -245,3 +245,9 @@ MAIL_FROM = os.getenv("MAIL_FROM", "Ma Baba Cloth Store <noreply@mababa.store>")
 
 # SMS
 TWOFACTOR_API_KEY = os.getenv("TWOFACTOR_API_KEY", "")
+
+# File & Data Upload Limits (50 MB)
+DATA_UPLOAD_MAX_MEMORY_SIZE = 52428800
+FILE_UPLOAD_MAX_MEMORY_SIZE = 52428800
+DATA_UPLOAD_MAX_NUMBER_FIELDS = 10240
+
