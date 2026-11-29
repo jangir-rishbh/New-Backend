@@ -210,10 +210,12 @@ class ProductDetailView(APIView):
         else:
             product_id = None
             product_slug = identifier
-            cache_key = f"product:slug:{product_slug}"
+            cache_key = KEYS.productSlugDetail(product_slug)
 
         # 1. Try Redis cache
         cached = get_cache(cache_key)
+        if cached is None and not is_numeric:
+            cached = get_cache(f"product:slug:{product_slug}")
         if cached is not None:
             if "products" not in cached and "data" in cached:
                 cached["products"] = cached["data"]
@@ -271,6 +273,7 @@ class ProductDetailView(APIView):
         ttl = settings_cache.get("productDetails", 86400)
         set_cache(KEYS.productDetail(product.id), response_body, ttl=ttl)
         if product.slug:
+            set_cache(KEYS.productSlugDetail(product.slug), response_body, ttl=ttl)
             set_cache(f"product:slug:{product.slug}", response_body, ttl=ttl)
 
         resp_time = (time.time() - start_time) * 1000

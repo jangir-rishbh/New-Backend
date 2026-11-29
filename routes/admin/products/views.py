@@ -530,6 +530,7 @@ class AdminProductListView(APIView):
                     if img_url:
                         VariantImage.objects.create(variant=pv, image_url=str(img_url).strip(), sort_order=0)
 
+            invalidate_product_cache(product.id, slug=product.slug)
             invalidate_catalog_cache()
             variants_map = fetch_variants_by_product_ids([product.id])
             meta_map = fetch_product_metadata_map([product.id])
@@ -563,6 +564,10 @@ class AdminProductDetailView(APIView):
             product = Product.objects.filter(id=pk).first()
             if not product:
                 return Response({"success": False, "message": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+
+            old_slug = product.slug
+            old_category = getattr(product, "category", None)
+            old_cat_slug = old_category.slug if old_category else None
 
             body = request.data or {}
             with transaction.atomic():
@@ -631,7 +636,24 @@ class AdminProductDetailView(APIView):
                         if body.get("image"):
                             VariantImage.objects.create(variant=pv, image_url=str(body["image"]).strip(), sort_order=0)
 
-            invalidate_product_cache(product.id)
+            new_slug = product.slug
+            new_category = getattr(product, "category", None)
+            new_cat_slug = new_category.slug if new_category else None
+
+            extra_paths = []
+            if old_cat_slug:
+                extra_paths.append(f"/category/{old_cat_slug}")
+            if new_cat_slug:
+                extra_paths.append(f"/category/{new_cat_slug}")
+            extra_slugs = [old_slug] if old_slug and old_slug != new_slug else []
+
+            invalidate_product_cache(
+                product.id,
+                slug=new_slug,
+                extra_slugs=extra_slugs,
+                category_slug=new_cat_slug,
+                extra_paths=extra_paths
+            )
             invalidate_catalog_cache()
 
             variants_map = fetch_variants_by_product_ids([product.id])
@@ -652,8 +674,11 @@ class AdminProductDetailView(APIView):
         if not product:
             return Response({"success": False, "message": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
         pid = product.id
+        pslug = product.slug
+        pcat = getattr(product, "category", None)
+        pcat_slug = pcat.slug if pcat else None
         product.delete()
-        invalidate_product_cache(pid)
+        invalidate_product_cache(pid, slug=pslug, category_slug=pcat_slug)
         invalidate_catalog_cache()
         return Response({"success": True, "message": "Product deleted successfully."}, status=status.HTTP_200_OK)
 

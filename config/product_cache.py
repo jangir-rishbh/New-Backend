@@ -27,6 +27,8 @@ ENV_PREFIX = os.getenv("DB_MODE", "local").strip().lower()
 class KEYS:
     @staticmethod
     def productDetail(product_id): return f"{ENV_PREFIX}:storefront:product:{product_id}"
+    @staticmethod
+    def productSlugDetail(slug): return f"{ENV_PREFIX}:storefront:product:slug:{slug}"
     catalogVersion = f"{ENV_PREFIX}:storefront:catalog:version"
     @staticmethod
     def listing(version, query_hash): return f"{ENV_PREFIX}:storefront:listing:v{version}:{query_hash}"
@@ -272,16 +274,27 @@ def set_admin_product_list_cache(query_hash: str, data, ttl: int = 300):
     key = KEYS.adminProductList(v, query_hash)
     return set_cache(key, data, ttl=ttl)
 
-def _notify_frontend_revalidation(tag="products", path=None):
+def _notify_frontend_revalidation(tag="products", path=None, paths=None, product_id=None, slug=None):
     def _ping():
         urls = []
         env_url = os.getenv("STOREFRONT_REVALIDATE_URL", "").strip()
         if env_url:
             urls.append(env_url)
+        urls.append("https://www.mababa.store/api/revalidate")
         urls.append("http://127.0.0.1:3000/api/revalidate")
         secret = os.getenv("STOREFRONT_REVALIDATE_SECRET", "mb-secret-revalidate-token")
 
-        payload_dict = {"secret": secret, "tag": tag}
+        all_paths = list(paths or [])
+        if path and path not in all_paths:
+            all_paths.append(path)
+
+        payload_dict = {
+            "secret": secret,
+            "tag": tag,
+            "productId": product_id,
+            "slug": slug,
+            "paths": all_paths,
+        }
         if path:
             payload_dict["path"] = path
         payload = json.dumps(payload_dict).encode("utf-8")
@@ -289,8 +302,12 @@ def _notify_frontend_revalidation(tag="products", path=None):
         for u in set(urls):
             try:
                 import urllib.request
-                req = urllib.request.Request(u, data=payload, headers={"Content-Type": "application/json"})
-                with urllib.request.urlopen(req, timeout=1.5):
+                req = urllib.request.Request(
+                    u,
+                    data=payload,
+                    headers={"Content-Type": "application/json", "User-Agent": "DjangoBackend/1.0"}
+                )
+                with urllib.request.urlopen(req, timeout=3.0):
                     pass
             except Exception:
                 pass
@@ -324,12 +341,66 @@ def invalidate_catalog_cache():
     except Exception as err:
         return {"success": False, "error": str(err)}
 
-def invalidate_product_cache(product_id: int):
-    _notify_frontend_revalidation(tag=f"product-{product_id}", path=f"/product/{product_id}")
-    _notify_frontend_revalidation(tag="products", path="/")
+def invalidate_product_cache(product_id: int, slug: str = None, extra_slugs: list = None, category_slug: str = None, extra_paths: list = None):
+    # If slug is not provided, try to find it
+    if not slug:
+        try:
+            from routes.products.models import Product
+            prod = Product.objects.filter(id=product_id).values("slug", "category__slug").first()
+            if prod:
+                slug = prod.get("slug")
+                if not category_slug and prod.get("category__slug"):
+                    category_slug = prod.get("category__slug")
+        except Exception:
+            pass
+
+    slugs_to_clear = set()
+    if slug:
+        slugs_to_clear.add(slug)
+    if extra_slugs:
+        for s in extra_slugs:
+            if s:
+                slugs_to_clear.add(s)
+
+    paths = [f"/product/{product_id}"]
+    for s in slugs_to_clear:
+        paths.append(f"/product/{s}")
+    if category_slug:
+        paths.append(f"/category/{category_slug}")
+    if extra_paths:
+        for p in extra_paths:
+            if p and p not in paths:
+                paths.append(p)
+
+    _notify_frontend_revalidation(
+        tag="products",
+        path=f"/product/{product_id}",
+        paths=paths,
+        product_id=product_id,
+        slug=slug
+    )
+
     try:
-        key = KEYS.productDetail(product_id)
-        redis_client.delete(key)
+        keys_to_delete = [
+            KEYS.productDetail(product_id),
+            f"product:{product_id}",
+            f"{ENV_PREFIX}:product:{product_id}",
+            f"{ENV_PREFIX}:storefront:product:{product_id}",
+        ]
+        for s in slugs_to_clear:
+            keys_to_delete.extend([
+                KEYS.productSlugDetail(s),
+                f"product:slug:{s}",
+                f"{ENV_PREFIX}:product:slug:{s}",
+                f"{ENV_PREFIX}:storefront:product:slug:{s}",
+            ])
+
+        for k in set(keys_to_delete):
+            try:
+                redis_client.delete(k)
+            except Exception:
+                pass
+
         # also bump catalog version to invalidate listings that might contain old pricing/stock
         try:
             redis_client.incrby(KEYS.catalogVersion, 1)
@@ -341,7 +412,7 @@ def invalidate_product_cache(product_id: int):
             product_id=product_id,
             endpoint=f"/api/admin/cache/clear-product/{product_id}",
             status="success",
-            details=f"Product #{product_id} cache key deleted."
+            details=f"Product #{product_id} and slugs {list(slugs_to_clear)} cache deleted."
         )
         return {"success": True, "productId": product_id}
     except Exception as err:
