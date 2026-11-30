@@ -451,9 +451,10 @@ class AdminProductListView(APIView):
             limit = 100
         category_id = request.query_params.get("categoryId")
         search = request.query_params.get("search")
+        status_filter = request.query_params.get("status")
         refresh = str(request.query_params.get("refresh", "false")).lower() in ("true", "1")
 
-        cache_query_hash = f"cat={category_id or 'all'}&page={page}&limit={limit}&s={search or 'none'}"
+        cache_query_hash = f"cat={category_id or 'all'}&page={page}&limit={limit}&s={search or 'none'}&st={status_filter or 'all'}"
         if not refresh:
             cached = get_admin_product_list_cache(cache_query_hash)
             if cached is not None:
@@ -464,6 +465,8 @@ class AdminProductListView(APIView):
             qs = qs.filter(category_id=category_id)
         if search:
             qs = qs.filter(name__icontains=search)
+        if status_filter and str(status_filter).strip().lower() not in ("all", ""):
+            qs = qs.filter(status=str(status_filter).strip().lower())
 
         total = qs.count()
         start = (page - 1) * limit
@@ -474,6 +477,29 @@ class AdminProductListView(APIView):
 
         data_list = [to_admin_lean_product(p, variants_map.get(p.id), inv_map.get(p.id), include_cost_price=True) for p in products]
 
+        summary = None
+        if page == 1:
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("""
+                        SELECT
+                            COUNT(*) AS total_count,
+                            COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active_count,
+                            COALESCE(SUM(CASE WHEN status = 'draft' THEN 1 ELSE 0 END), 0) AS draft_count,
+                            (SELECT COUNT(*) FROM product_inventory WHERE stock_quantity <= 10) AS low_stock_count
+                        FROM products;
+                    """)
+                    s_row = cursor.fetchone()
+                    if s_row:
+                        summary = {
+                            "total": int(s_row[0] or 0),
+                            "active": int(s_row[1] or 0),
+                            "drafts": int(s_row[2] or 0),
+                            "lowStock": int(s_row[3] or 0),
+                        }
+            except Exception as sum_err:
+                logger.warning("Could not compute product summary stats: %s", sum_err)
+
         resp_payload = {
             "success": True,
             "data": data_list,
@@ -482,7 +508,8 @@ class AdminProductListView(APIView):
                 "limit": limit,
                 "total": total,
                 "totalPages": math.ceil(total / limit) if limit else 1,
-            }
+            },
+            "summary": summary,
         }
         set_admin_product_list_cache(cache_query_hash, resp_payload, ttl=300)
         return Response(resp_payload, status=status.HTTP_200_OK)
