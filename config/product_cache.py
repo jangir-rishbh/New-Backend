@@ -316,10 +316,18 @@ def _notify_frontend_revalidation(tag="products", path=None, paths=None, product
     except Exception:
         pass
 
+def invalidate_dashboard_cache():
+    try:
+        for prefix in ("production", "local"):
+            redis_client.delete(f"{prefix}:admin:dashboard:summary")
+    except Exception:
+        pass
+
 def invalidate_catalog_cache():
     global _catalog_version_cache
     _catalog_version_cache["expires_at"] = 0.0
     _notify_frontend_revalidation()
+    invalidate_dashboard_cache()
     try:
         try:
             redis_client.incrby(KEYS.catalogVersion, 1)
@@ -406,6 +414,7 @@ def invalidate_product_cache(product_id: int, slug: str = None, extra_slugs: lis
             redis_client.incrby(KEYS.catalogVersion, 1)
         except Exception:
             pass
+        invalidate_dashboard_cache()
         record_metric("invalidations")
         record_cache_activity(
             event_type="INVALIDATE_PRODUCT",

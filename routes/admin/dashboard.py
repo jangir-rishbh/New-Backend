@@ -1,38 +1,67 @@
+import os
+import time
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
-from django.db.models import Sum
+from django.db import connection
 from middlewares.require_admin import IsAdminUserStrict
-from db.models import Product, Order, Variable, Profile
+from db.models import Order
+from config.product_cache import get_cache, set_cache
+
+ENV_PREFIX = os.getenv("DB_MODE", "local").strip().lower()
+DASHBOARD_CACHE_KEY = f"{ENV_PREFIX}:admin:dashboard:summary"
 
 class AdminDashboardSummaryView(APIView):
     permission_classes = [IsAdminUserStrict]
 
     def get(self, request):
+        start_time = time.time()
         try:
-            # 1. High-speed aggregate counts directly in DB
-            product_count = Product.objects.count()
-            order_count = Order.objects.count()
-            total_rev_dict = Order.objects.filter(payment_status__iexact="paid").aggregate(total=Sum("total_amount"))
-            total_revenue = float(total_rev_dict["total"] or 0)
-            variable_count = Variable.objects.count()
-            user_count = Profile.objects.count()
+            # 1. Try Redis cache first (sub-3ms instant response)
+            params = getattr(request, "query_params", request.GET)
+            force_refresh = (params.get("refresh") or "").strip().lower() in ("true", "1")
+            if not force_refresh:
+                cached = get_cache(DASHBOARD_CACHE_KEY)
+                if cached:
+                    cached["cached"] = True
+                    cached["responseTimeMs"] = round((time.time() - start_time) * 1000, 2)
+                    return Response(cached, status=status.HTTP_200_OK)
 
-            # 2. Latest 6 orders with pre-fetched relations
-            latest_orders = Order.objects.select_related("user", "address").order_by("-id")[:6]
+            # 2. Consolidated single-trip SQL aggregation
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT 
+                        (SELECT COUNT(*) FROM products) AS product_count,
+                        (SELECT COUNT(*) FROM orders) AS order_count,
+                        (SELECT COALESCE(SUM(total_amount), 0) FROM orders WHERE LOWER(payment_status) = 'paid') AS total_revenue,
+                        (SELECT COUNT(*) FROM variables) AS variable_count,
+                        (SELECT COUNT(*) FROM profiles) AS user_count,
+                        (SELECT COUNT(*) FROM product_inventory WHERE stock_quantity <= 5) AS low_stock_count;
+                """)
+                row = cursor.fetchone()
+                product_count = int(row[0] or 0)
+                order_count = int(row[1] or 0)
+                total_revenue = float(row[2] or 0)
+                variable_count = int(row[3] or 0)
+                user_count = int(row[4] or 0)
+                low_stock_count = int(row[5] or 0)
+
+            # 3. Latest 6 orders with pre-fetched relations
             orders_data = []
-            for o in latest_orders:
-                cust_name = (o.address.full_name if o.address else None) or (o.user.full_name if o.user else "Customer")
-                orders_data.append({
-                    "id": str(o.id),
-                    "orderNumber": f"ORD-{o.id}",
-                    "customerName": cust_name,
-                    "totalAmount": float(o.total_amount or 0),
-                    "orderStatus": o.order_status or "placed",
-                    "createdAt": o.created_at.isoformat() if hasattr(o.created_at, "isoformat") else str(o.created_at),
-                })
+            if order_count > 0:
+                latest_orders = Order.objects.select_related("user", "address").order_by("-id")[:6]
+                for o in latest_orders:
+                    cust_name = (o.address.full_name if o.address else None) or (o.user.full_name if o.user else "Customer")
+                    orders_data.append({
+                        "id": str(o.id),
+                        "orderNumber": f"ORD-{o.id}",
+                        "customerName": cust_name,
+                        "totalAmount": float(o.total_amount or 0),
+                        "orderStatus": o.order_status or "placed",
+                        "createdAt": o.created_at.isoformat() if hasattr(o.created_at, "isoformat") else str(o.created_at),
+                    })
 
-            return Response({
+            resp_payload = {
                 "success": True,
                 "data": {
                     "productCount": product_count,
@@ -40,8 +69,16 @@ class AdminDashboardSummaryView(APIView):
                     "totalRevenue": total_revenue,
                     "variableCount": variable_count,
                     "userCount": user_count,
+                    "lowStockCount": low_stock_count,
                     "recentOrders": orders_data,
-                }
-            }, status=status.HTTP_200_OK)
+                },
+                "cached": False,
+                "responseTimeMs": round((time.time() - start_time) * 1000, 2),
+            }
+
+            # Cache in Redis with 60s TTL
+            set_cache(DASHBOARD_CACHE_KEY, resp_payload, ttl=60)
+
+            return Response(resp_payload, status=status.HTTP_200_OK)
         except Exception as err:
             return Response({"success": False, "message": str(err)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
