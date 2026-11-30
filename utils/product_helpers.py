@@ -113,23 +113,44 @@ def to_spec_list(val):
     return res
 
 _CATEGORY_CACHE = {}
+_CATEGORIES_INITIALIZED = False
+
+def get_all_categories_map():
+    global _CATEGORY_CACHE, _CATEGORIES_INITIALIZED
+    if _CATEGORIES_INITIALIZED and _CATEGORY_CACHE:
+        return _CATEGORY_CACHE
+    try:
+        from routes.categories.models import Category
+        cats = list(Category.objects.all())
+        cat_map = {c.id: c for c in cats}
+        _CATEGORY_CACHE = cat_map
+        _CATEGORIES_INITIALIZED = True
+        return _CATEGORY_CACHE
+    except Exception as e:
+        logger.warning("Failed to initialize categories cache: %s", e)
+        return _CATEGORY_CACHE
+
+def invalidate_in_memory_categories_cache():
+    global _CATEGORY_CACHE, _CATEGORIES_INITIALIZED
+    _CATEGORY_CACHE = {}
+    _CATEGORIES_INITIALIZED = False
 
 def get_category_by_id(cat_id):
     if not cat_id:
         return None
-    if cat_id in _CATEGORY_CACHE:
-        return _CATEGORY_CACHE[cat_id]
-    try:
-        from routes.categories.models import Category
-        cats = list(Category.objects.select_related("parent__parent").all())
-        for c in cats:
-            _CATEGORY_CACHE[c.id] = c
-        return _CATEGORY_CACHE.get(cat_id)
-    except Exception:
-        return None
+    cat_map = get_all_categories_map()
+    return cat_map.get(cat_id)
 
 def resolve_category_info(row):
-    cat_id = row.category_id if hasattr(row, "category_id") else (row.category.id if getattr(row, "category", None) else None)
+    cat_id = None
+    if isinstance(row, dict):
+        cat_id = row.get("category_id") or (row.get("category", {}).get("id") if isinstance(row.get("category"), dict) else None)
+    elif hasattr(row, "category_id"):
+        cat_id = row.category_id
+    elif hasattr(row, "_state") and "category" in getattr(row._state, "fields_cache", {}):
+        cat_inst = row._state.fields_cache["category"]
+        cat_id = cat_inst.id if cat_inst else None
+
     if not cat_id:
         return {
             "categoryId": None,
@@ -143,7 +164,8 @@ def resolve_category_info(row):
             "breadcrumbs": [{"name": "Home", "url": "/"}, {"name": "Men", "url": "/category/men"}],
         }
 
-    cat_obj = getattr(row, "category", None) or get_category_by_id(cat_id)
+    cat_map = get_all_categories_map()
+    cat_obj = cat_map.get(cat_id)
     if not cat_obj:
         return {
             "categoryId": cat_id,
@@ -162,7 +184,8 @@ def resolve_category_info(row):
     depth = 0
     while curr and depth < 6:
         chain.append(curr)
-        curr = curr.parent
+        p_id = getattr(curr, "parent_id", None)
+        curr = cat_map.get(p_id) if p_id else None
         depth += 1
 
     chain_rev = list(reversed(chain))

@@ -326,6 +326,11 @@ def invalidate_dashboard_cache():
 def invalidate_catalog_cache():
     global _catalog_version_cache
     _catalog_version_cache["expires_at"] = 0.0
+    try:
+        from utils.product_helpers import invalidate_in_memory_categories_cache
+        invalidate_in_memory_categories_cache()
+    except Exception:
+        pass
     _notify_frontend_revalidation()
     invalidate_dashboard_cache()
     try:
@@ -428,6 +433,11 @@ def invalidate_product_cache(product_id: int, slug: str = None, extra_slugs: lis
         return {"success": False, "error": str(err)}
 
 def invalidate_categories_cache():
+    try:
+        from utils.product_helpers import invalidate_in_memory_categories_cache
+        invalidate_in_memory_categories_cache()
+    except Exception:
+        pass
     _notify_frontend_revalidation(tag="categories", path="/")
     try:
         try:

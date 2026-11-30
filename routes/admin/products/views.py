@@ -451,11 +451,13 @@ class AdminProductListView(APIView):
             limit = 100
         category_id = request.query_params.get("categoryId")
         search = request.query_params.get("search")
+        refresh = str(request.query_params.get("refresh", "false")).lower() in ("true", "1")
 
         cache_query_hash = f"cat={category_id or 'all'}&page={page}&limit={limit}&s={search or 'none'}"
-        cached = get_admin_product_list_cache(cache_query_hash)
-        if cached is not None:
-            return Response(cached, status=status.HTTP_200_OK)
+        if not refresh:
+            cached = get_admin_product_list_cache(cache_query_hash)
+            if cached is not None:
+                return Response(cached, status=status.HTTP_200_OK)
 
         qs = Product.objects.all().order_by("-id")
         if category_id:
