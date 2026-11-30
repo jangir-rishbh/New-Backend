@@ -23,6 +23,13 @@ ADMIN_REFRESH_DAYS = getattr(settings, "ADMIN_REFRESH_TOKEN_EXPIRES_DAYS", 3)
 
 CONCURRENCY_GRACE_SECONDS = 15
 
+def get_concurrency_grace_ttl() -> int:
+    try:
+        from config.product_cache import get_cache_settings
+        return int(get_cache_settings().get("refreshTokenGrace", CONCURRENCY_GRACE_SECONDS))
+    except Exception:
+        return CONCURRENCY_GRACE_SECONDS
+
 def get_refresh_ttl(is_admin: bool = False) -> timedelta:
     return timedelta(days=ADMIN_REFRESH_DAYS if is_admin else CUSTOMER_REFRESH_DAYS)
 
@@ -272,7 +279,7 @@ def rotate_refresh_token(raw_token: str, ip: str = None, user_agent: str = None,
     if redis_client and not getattr(redis_client, "is_noop", False):
         try:
             ttl_seconds = int(ttl.total_seconds())
-            redis_client.set(f"grace_refresh:{token_hash}", new_raw_token, ex=CONCURRENCY_GRACE_SECONDS)
+            redis_client.set(f"grace_refresh:{token_hash}", new_raw_token, ex=get_concurrency_grace_ttl())
             redis_client.set(f"token_user:{new_token_hash}", str(user.id), ex=ttl_seconds)
             redis_client.delete(f"token_user:{token_hash}")
         except Exception as e:

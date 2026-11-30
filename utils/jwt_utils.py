@@ -110,6 +110,13 @@ def verify_password_reset_token(token: str):
         "error": None
     }
 
+def get_token_revocation_ttl() -> int:
+    try:
+        from config.product_cache import get_cache_settings
+        return int(get_cache_settings().get("tokenRevocation", RESET_TOKEN_EXPIRES_IN_SECONDS))
+    except Exception:
+        return RESET_TOKEN_EXPIRES_IN_SECONDS
+
 def consume_password_reset_token(token: str):
     res = verify_password_reset_token(token)
     if not res["valid"]:
@@ -118,7 +125,7 @@ def consume_password_reset_token(token: str):
     jti = res["payload"]["jti"]
     try:
         if redis_client and not getattr(redis_client, "is_noop", False):
-            redis_client.set(f"revoked_jti:{jti}", "1", ex=RESET_TOKEN_EXPIRES_IN_SECONDS)
+            redis_client.set(f"revoked_jti:{jti}", "1", ex=get_token_revocation_ttl())
         else:
             in_memory_consumed_reset_tokens.add(jti)
         return True

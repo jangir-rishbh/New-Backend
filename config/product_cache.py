@@ -9,10 +9,21 @@ from concurrent.futures import ThreadPoolExecutor
 from config.redis_client import redis_client
 
 DEFAULT_TTLS = {
-    "productDetails": 86400,  # 24 hours (auto-invalidated on admin edits)
-    "productListings": 300,
-    "categories": 300,
-    "homepage": 120,
+    # Storefront Catalog
+    "productDetails": 86400,        # 24 hours (auto-invalidated on admin edits)
+    "productListings": 300,          # 5 minutes
+    "categories": 300,               # 5 minutes
+    "homepage": 120,                 # 2 minutes
+
+    # Admin Panel
+    "adminProductsList": 300,        # 5 minutes
+    "adminDashboardSummary": 60,     # 1 minute
+
+    # Auth & Security (Redis)
+    "otpExpiry": 300,                # 5 minutes
+    "otpCooldown": 30,               # 30 seconds
+    "tokenRevocation": 600,          # 10 minutes
+    "refreshTokenGrace": 15,         # 15 seconds
 }
 
 TTL_LIMITS = {
@@ -269,7 +280,12 @@ def get_admin_product_list_cache(query_hash: str):
     key = KEYS.adminProductList(v, query_hash)
     return get_cache(key)
 
-def set_admin_product_list_cache(query_hash: str, data, ttl: int = 300):
+def set_admin_product_list_cache(query_hash: str, data, ttl: int = None):
+    if ttl is None:
+        try:
+            ttl = get_cache_settings().get("adminProductsList", 300)
+        except Exception:
+            ttl = 300
     v = get_catalog_version()
     key = KEYS.adminProductList(v, query_hash)
     return set_cache(key, data, ttl=ttl)

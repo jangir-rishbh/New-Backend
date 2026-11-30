@@ -7,6 +7,20 @@ OTP_EXPIRY_SECONDS = 300  # 5 minutes
 RESEND_COOLDOWN_SECONDS = 30  # 30 seconds
 MAX_ATTEMPTS = 5
 
+def get_otp_expiry_ttl() -> int:
+    try:
+        from config.product_cache import get_cache_settings
+        return int(get_cache_settings().get("otpExpiry", OTP_EXPIRY_SECONDS))
+    except Exception:
+        return OTP_EXPIRY_SECONDS
+
+def get_otp_cooldown_ttl() -> int:
+    try:
+        from config.product_cache import get_cache_settings
+        return int(get_cache_settings().get("otpCooldown", RESEND_COOLDOWN_SECONDS))
+    except Exception:
+        return RESEND_COOLDOWN_SECONDS
+
 in_memory_otp_store = {}
 in_memory_cooldown_store = {}
 
@@ -59,16 +73,20 @@ def store_otp(email: str, purpose: str = "generic"):
     stored_in_redis = False
     if not getattr(redis_client, "is_noop", False):
         try:
+            expiry_ttl = get_otp_expiry_ttl()
+            cooldown_ttl = get_otp_cooldown_ttl()
             redis_hset(redis_client, otp_key, {"otp": str(otp), "attempts": 0, "purpose": purpose})
-            redis_client.expire(otp_key, OTP_EXPIRY_SECONDS)
-            redis_client.set(cooldown_key, "1", ex=RESEND_COOLDOWN_SECONDS)
+            redis_client.expire(otp_key, expiry_ttl)
+            redis_client.set(cooldown_key, "1", ex=cooldown_ttl)
             stored_in_redis = True
         except Exception as err:
             print(f"[OTP Store Error in Redis]: {err}")
 
     if not stored_in_redis:
-        in_memory_otp_store[norm_email] = {"otp": str(otp), "attempts": 0, "expires": time.time() + OTP_EXPIRY_SECONDS}
-        in_memory_cooldown_store[norm_email] = time.time() + RESEND_COOLDOWN_SECONDS
+        expiry_ttl = get_otp_expiry_ttl()
+        cooldown_ttl = get_otp_cooldown_ttl()
+        in_memory_otp_store[norm_email] = {"otp": str(otp), "attempts": 0, "expires": time.time() + expiry_ttl}
+        in_memory_cooldown_store[norm_email] = time.time() + cooldown_ttl
 
     return {"success": True, "otp": otp, "cooldown": False}
 

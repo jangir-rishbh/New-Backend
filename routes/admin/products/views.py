@@ -511,7 +511,7 @@ class AdminProductListView(APIView):
             },
             "summary": summary,
         }
-        set_admin_product_list_cache(cache_query_hash, resp_payload, ttl=300)
+        set_admin_product_list_cache(cache_query_hash, resp_payload)
         return Response(resp_payload, status=status.HTTP_200_OK)
 
     def post(self, request):

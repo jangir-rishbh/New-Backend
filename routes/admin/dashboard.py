@@ -76,8 +76,14 @@ class AdminDashboardSummaryView(APIView):
                 "responseTimeMs": round((time.time() - start_time) * 1000, 2),
             }
 
-            # Cache in Redis with 60s TTL
-            set_cache(DASHBOARD_CACHE_KEY, resp_payload, ttl=60)
+            # Cache in Redis with configurable TTL
+            dash_ttl = 60
+            try:
+                from config.product_cache import get_cache_settings
+                dash_ttl = get_cache_settings().get("adminDashboardSummary", 60)
+            except Exception:
+                pass
+            set_cache(DASHBOARD_CACHE_KEY, resp_payload, ttl=dash_ttl)
 
             return Response(resp_payload, status=status.HTTP_200_OK)
         except Exception as err:
