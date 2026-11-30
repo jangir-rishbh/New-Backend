@@ -237,6 +237,7 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
     tax_meta = metadata.get("tax") if metadata else None
     seo_meta = metadata.get("seo") if metadata else None
     filt_meta = metadata.get("filters") if metadata else None
+    color_family_val = filt_meta.get("color_family") if filt_meta else None
 
     formatted_variants = None
     if variants is not None:
@@ -249,6 +250,13 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
             v_copy["discount"] = v_disc
             if not isinstance(v_copy.get("attributes"), dict):
                 v_copy["attributes"] = {}
+            else:
+                v_copy["attributes"] = dict(v_copy["attributes"])
+
+            if not any("color" in k.lower() or "colour" in k.lower() for k in v_copy["attributes"].keys()):
+                if color_family_val:
+                    v_copy["attributes"]["Color"] = color_family_val
+
             formatted_variants.append(v_copy)
 
     # Clean description lists
@@ -408,6 +416,10 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
         "sizeMeasurements": size_measurements,
         "sizePricing": size_pricing,
         "variantSizePricing": variant_size_pricing,
+        "color": color_family_val,
+        "colorFamily": color_family_val,
+        "selectedColor": color_family_val,
+        "colors": [color_family_val] if color_family_val else [],
     }
 
     if formatted_variants is not None:
@@ -495,11 +507,25 @@ def fetch_variants_by_product_ids(product_ids):
         except Exception as err:
             pass
 
+    filter_color_by_pid = {}
+    try:
+        from db.models import ProductFilter
+        for pf in ProductFilter.objects.filter(product_id__in=product_ids).values("product_id", "color_family"):
+            if pf.get("color_family"):
+                filter_color_by_pid[pf["product_id"]] = pf["color_family"]
+    except Exception:
+        pass
+
     res_map = {}
     for v in variants:
         imgs = images_by_variant.get(v.id, [])
         szs = sizes_by_variant.get(v.id, [])
-        attrs = attrs_by_variant.get(v.id, {})
+        attrs = dict(attrs_by_variant.get(v.id, {}))
+        if not any("color" in k.lower() or "colour" in k.lower() for k in attrs.keys()):
+            fam_color = filter_color_by_pid.get(v.product_id)
+            if fam_color:
+                attrs["Color"] = fam_color
+
         v_dict = {
             "id": v.id,
             "productId": v.product_id,
@@ -604,13 +630,44 @@ def fetch_listing_variants_by_product_ids(product_ids):
         if url and "example.com" not in url and url.startswith("http"):
             images_by_variant.setdefault(img.variant_id, []).append(url)
 
+    # Fetch variation attributes from variant_value_pivot
+    attrs_by_variant = {}
+    if v_ids:
+        from db.models import VariantValuePivot
+        try:
+            pivots = VariantValuePivot.objects.filter(variant_id__in=v_ids).select_related("variable_value__variable")
+            for p in pivots:
+                if p.variable_value and p.variable_value.variable:
+                    var_name = p.variable_value.variable.name
+                    val_label = p.variable_value.label
+                    if var_name and val_label:
+                        attrs_by_variant.setdefault(p.variant_id, {})[var_name] = val_label
+        except Exception:
+            pass
+
+    filter_color_by_pid = {}
+    try:
+        from db.models import ProductFilter
+        for pf in ProductFilter.objects.filter(product_id__in=product_ids).values("product_id", "color_family"):
+            if pf.get("color_family"):
+                filter_color_by_pid[pf["product_id"]] = pf["color_family"]
+    except Exception:
+        pass
+
     res_map = {}
     for v in variants:
         imgs = images_by_variant.get(v.id, [])
+        attrs = dict(attrs_by_variant.get(v.id, {}))
+        if not any("color" in k.lower() or "colour" in k.lower() for k in attrs.keys()):
+            fam_color = filter_color_by_pid.get(v.product_id)
+            if fam_color:
+                attrs["Color"] = fam_color
+
         v_dict = {
             "id": v.id,
             "productId": v.product_id,
-            "attributes": {},
+            "attributes": attrs,
+            "color": attrs.get("Color") or filter_color_by_pid.get(v.product_id),
             "price": float(v.price),
             "mrp": float(v.mrp or 0),
             "stock": v.stock,
@@ -672,6 +729,15 @@ def to_listing_api_product(row, variants=None, default_stock=0, include_cost_pri
 
     cat_info = resolve_category_info(row)
 
+    color_val = None
+    for v in formatted_variants:
+        if v.get("attributes") and v["attributes"].get("Color"):
+            color_val = v["attributes"]["Color"]
+            break
+        elif v.get("color"):
+            color_val = v["color"]
+            break
+
     return {
         "id": row.id,
         "name": row.name,
@@ -703,6 +769,10 @@ def to_listing_api_product(row, variants=None, default_stock=0, include_cost_pri
         "videoUrl": row.video_url,
         "createdAt": row.created_at.isoformat() if hasattr(row.created_at, "isoformat") else str(row.created_at),
         "variants": formatted_variants,
+        "color": color_val,
+        "colorFamily": color_val,
+        "selectedColor": color_val,
+        "colors": [color_val] if color_val else [],
     }
 
 
