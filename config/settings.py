@@ -189,7 +189,7 @@ def cors_allow_origin_func(origin):
     return is_allowed_origin(origin)
 
 CORS_ALLOWED_ORIGIN_REGEXES = [
-    r"^https://(?:ma-baba|mababa|new-admin)(?:-[a-z0-9]+)*\.vercel\.app$",
+    r"^https://(?:ma-baba|mababa|new-admin|flutter-super-admin)(?:-[a-z0-9]+)*\.vercel\.app$",
     r"^http://(?:localhost|127\.0\.0\.1)(?::\d+)?$",
 ]
 

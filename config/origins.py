@@ -28,12 +28,13 @@ PROJECT_VERCEL_ROOTS = [
     "ma-baba-admin.vercel.app",
     "ma-baba-new-admin.vercel.app",
     "new-admin.vercel.app",
+    "flutter-super-admin-panel.vercel.app",
     "ma-baba-cloth-store.vercel.app",
     "ma-baba-cloth-store-v2-frontend.vercel.app",
 ]
 
 PROJECT_VERCEL_PREVIEW_REGEX = re.compile(
-    r"^(?:(?:ma-baba|mababa|new-admin)(?:-[a-z0-9]+)*)\.vercel\.app$",
+    r"^(?:(?:ma-baba|mababa|new-admin|flutter-super-admin)(?:-[a-z0-9]+)*)\.vercel\.app$",
     re.IGNORECASE
 )
 
