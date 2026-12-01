@@ -189,7 +189,8 @@ def cors_allow_origin_func(origin):
     return is_allowed_origin(origin)
 
 CORS_ALLOWED_ORIGIN_REGEXES = [
-    r"^https://(?:ma-baba|mababa)(?:-[a-z0-9]+)*-[a-z0-9-]+\.vercel\.app$",
+    r"^https://(?:ma-baba|mababa|new-admin)(?:-[a-z0-9]+)*\.vercel\.app$",
+    r"^http://(?:localhost|127\.0\.0\.1)(?::\d+)?$",
 ]
 
 # Caching & Rate Limiting Configuration
