@@ -313,6 +313,19 @@ def sync_product_variants(product, variants_in):
     num_existing = len(existing_variants)
     num_incoming = len(variants_in)
 
+    reused_ids = [pv.id for pv in existing_variants[:num_incoming]]
+    if reused_ids:
+        VariantImage.objects.filter(variant_id__in=reused_ids).delete()
+        VariantSize.objects.filter(variant_id__in=reused_ids).delete()
+        placeholders = ",".join(["%s"] * len(reused_ids))
+        with connection.cursor() as cursor:
+            cursor.execute(f"DELETE FROM variant_value_pivot WHERE variant_id IN ({placeholders})", reused_ids)
+
+    images_to_create = []
+    sizes_to_create = []
+    pivot_pairs = []
+    cached_var_targets = {}
+
     for idx, v in enumerate(variants_in):
         price = parse_decimal(v.get("price"), default=product.selling_price or 0.0)
         mrp = parse_decimal(v.get("mrp"), default=product.mrp or 0.0)
@@ -335,10 +348,6 @@ def sync_product_variants(product, variants_in):
             pv.stock = stock
             pv.sort_order = sort_order
             pv.save()
-            VariantImage.objects.filter(variant=pv).delete()
-            VariantSize.objects.filter(variant=pv).delete()
-            with connection.cursor() as cursor:
-                cursor.execute("DELETE FROM variant_value_pivot WHERE variant_id = %s", [pv.id])
         else:
             pv = ProductVariant.objects.create(
                 product=product,
@@ -349,15 +358,17 @@ def sync_product_variants(product, variants_in):
                 sort_order=sort_order,
             )
 
-        # Images
+        # Queue images for bulk insert
         imgs_in = v.get("images") or []
         if not imgs_in and v.get("image"):
             imgs_in = [v["image"]]
         for img_idx, img_url in enumerate(imgs_in):
             if img_url and str(img_url).strip():
-                VariantImage.objects.create(variant=pv, image_url=str(img_url).strip(), sort_order=img_idx)
+                images_to_create.append(
+                    VariantImage(variant=pv, image_url=str(img_url).strip(), sort_order=img_idx)
+                )
 
-        # Sizes
+        # Queue sizes for bulk insert
         for sz in sizes_in:
             if isinstance(sz, dict):
                 s_name = str(sz.get("sizeName") or sz.get("name") or sz.get("size") or "").strip()
@@ -367,17 +378,19 @@ def sync_product_variants(product, variants_in):
                 s_mrp = parse_decimal(sz.get("mrp"), default=mrp)
                 s_cost = parse_decimal(sz.get("costPrice")) if sz.get("costPrice") is not None else None
                 if s_name:
-                    VariantSize.objects.create(
-                        variant=pv,
-                        size_name=s_name,
-                        stock=s_stock,
-                        sku=s_sku,
-                        price=s_price,
-                        mrp=s_mrp,
-                        cost_price=s_cost,
+                    sizes_to_create.append(
+                        VariantSize(
+                            variant=pv,
+                            size_name=s_name,
+                            stock=s_stock,
+                            sku=s_sku,
+                            price=s_price,
+                            mrp=s_mrp,
+                            cost_price=s_cost,
+                        )
                     )
 
-        # Attributes pivot
+        # Resolve attribute variable values
         attrs = v.get("attributes")
         if isinstance(attrs, dict) and attrs:
             for k, val in attrs.items():
@@ -389,16 +402,16 @@ def sync_product_variants(product, variants_in):
                 if not matched_id and val_map:
                     matched_id = val_map.get(val_str)
 
-                # If colour or size is not in val_map, dynamically create it in VariableValue
                 if not matched_id:
                     try:
-                        v_target = None
-                        if "colour" in k_str or "color" in k_str:
-                            v_target = Variable.objects.filter(Q(name__icontains="colour") | Q(name__icontains="color")).first()
-                        elif "size" in k_str:
-                            v_target = Variable.objects.filter(Q(name__icontains="size")).first()
-                        else:
-                            v_target = Variable.objects.filter(name__iexact=str(k).strip()).first()
+                        if k_str not in cached_var_targets:
+                            if "colour" in k_str or "color" in k_str:
+                                cached_var_targets[k_str] = Variable.objects.filter(Q(name__icontains="colour") | Q(name__icontains="color")).first()
+                            elif "size" in k_str:
+                                cached_var_targets[k_str] = Variable.objects.filter(Q(name__icontains="size")).first()
+                            else:
+                                cached_var_targets[k_str] = Variable.objects.filter(name__iexact=str(k).strip()).first()
+                        v_target = cached_var_targets.get(k_str)
 
                         if v_target:
                             new_vv, _ = VariableValue.objects.get_or_create(
@@ -414,11 +427,19 @@ def sync_product_variants(product, variants_in):
                         logger.warning("Could not auto-create variable value for %s=%s: %s", k, val, auto_err)
 
                 if matched_id:
-                    with connection.cursor() as cursor:
-                        cursor.execute(
-                            "INSERT INTO variant_value_pivot (variant_id, variable_value_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                            [pv.id, matched_id]
-                        )
+                    pivot_pairs.append((pv.id, matched_id))
+
+    if images_to_create:
+        VariantImage.objects.bulk_create(images_to_create, batch_size=100)
+    if sizes_to_create:
+        VariantSize.objects.bulk_create(sizes_to_create, batch_size=100)
+    if pivot_pairs:
+        unique_pairs = list(dict.fromkeys(pivot_pairs))
+        with connection.cursor() as cursor:
+            cursor.executemany(
+                "INSERT INTO variant_value_pivot (variant_id, variable_value_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                unique_pairs
+            )
 
     # Surplus variants: clean up or preserve if referenced by orders/cart
     if num_incoming < num_existing:
