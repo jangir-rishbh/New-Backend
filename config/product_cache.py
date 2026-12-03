@@ -244,7 +244,7 @@ def get_catalog_version():
             redis_client.set(KEYS.catalogVersion, "1")
             return 1
         v = int(version)
-        _catalog_version_cache = {"version": v, "expires_at": now + 30.0}
+        _catalog_version_cache = {"version": v, "expires_at": now + 3.0}
         return v
     except Exception:
         return 1
@@ -296,8 +296,14 @@ def _notify_frontend_revalidation(tag="products", path=None, paths=None, product
         env_url = os.getenv("STOREFRONT_REVALIDATE_URL", "").strip()
         if env_url:
             urls.append(env_url)
-        urls.append("https://www.mababa.store/api/revalidate")
-        urls.append("http://127.0.0.1:3000/api/revalidate")
+        if ENV_PREFIX == "production":
+            if "https://www.mababa.store/api/revalidate" not in urls:
+                urls.append("https://www.mababa.store/api/revalidate")
+        else:
+            urls.append("http://127.0.0.1:3000/api/revalidate")
+            if env_url and env_url not in urls:
+                urls.append(env_url)
+
         secret = os.getenv("STOREFRONT_REVALIDATE_SECRET", "mb-secret-revalidate-token")
 
         all_paths = list(paths or [])
@@ -315,7 +321,7 @@ def _notify_frontend_revalidation(tag="products", path=None, paths=None, product
             payload_dict["path"] = path
         payload = json.dumps(payload_dict).encode("utf-8")
 
-        for u in set(urls):
+        for u in list(dict.fromkeys(urls)):
             try:
                 import urllib.request
                 req = urllib.request.Request(
@@ -323,12 +329,18 @@ def _notify_frontend_revalidation(tag="products", path=None, paths=None, product
                     data=payload,
                     headers={"Content-Type": "application/json", "User-Agent": "DjangoBackend/1.0"}
                 )
-                with urllib.request.urlopen(req, timeout=3.0):
+                with urllib.request.urlopen(req, timeout=1.5):
                     pass
             except Exception:
                 pass
     try:
-        _bg_executor.submit(_ping)
+        fut = _bg_executor.submit(_ping)
+        if ENV_PREFIX == "production":
+            # Await briefly in serverless runtime so Vercel doesn't freeze background thread before POST completes
+            try:
+                fut.result(timeout=1.6)
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -371,17 +383,23 @@ def invalidate_catalog_cache():
         return {"success": False, "error": str(err)}
 
 def invalidate_product_cache(product_id: int, slug: str = None, extra_slugs: list = None, category_slug: str = None, extra_paths: list = None):
-    # If slug is not provided, try to find it
-    if not slug:
-        try:
-            from routes.products.models import Product
-            prod = Product.objects.filter(id=product_id).values("slug", "category__slug").first()
-            if prod:
-                slug = prod.get("slug")
-                if not category_slug and prod.get("category__slug"):
-                    category_slug = prod.get("category__slug")
-        except Exception:
-            pass
+    root_slug = None
+    try:
+        from routes.products.models import Product
+        prod = Product.objects.select_related("category__parent__parent").filter(id=product_id).first()
+        if prod:
+            if not slug:
+                slug = prod.slug
+            cat = getattr(prod, "category", None)
+            if cat:
+                if not category_slug:
+                    category_slug = cat.slug
+                curr = cat
+                while getattr(curr, "parent", None):
+                    curr = curr.parent
+                root_slug = curr.slug
+    except Exception:
+        pass
 
     slugs_to_clear = set()
     if slug:
@@ -394,8 +412,13 @@ def invalidate_product_cache(product_id: int, slug: str = None, extra_slugs: lis
     paths = [f"/product/{product_id}"]
     for s in slugs_to_clear:
         paths.append(f"/product/{s}")
+        if root_slug and category_slug:
+            clean_sub = category_slug[len(root_slug) + 1:] if category_slug.startswith(f"{root_slug}-") else category_slug
+            paths.append(f"/{root_slug}/{clean_sub}/{s}")
     if category_slug:
         paths.append(f"/category/{category_slug}")
+    if root_slug:
+        paths.append(f"/category/{root_slug}")
     if extra_paths:
         for p in extra_paths:
             if p and p not in paths:
@@ -520,7 +543,7 @@ def invalidate_user_orders_cache(user_id):
     if not user_id or getattr(redis_client, "is_noop", False):
         return
     try:
-        redis_client.delete(f"user:orders:{user_id}")
+        redis_client.delete(f"{ENV_PREFIX}:user:orders:{user_id}", f"user:orders:{user_id}")
     except Exception as err:
         print(f"[Cache Invalidate Orders Warning]: {err}")
 

@@ -5,7 +5,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import AllowAny
-from django.db.models import Q
+from django.db.models import F, Q
 
 import logging
 from db.models import Product, ProductInventory, Category
@@ -25,6 +25,7 @@ from utils.product_helpers import (
     fetch_variants_by_product_ids,
     fetch_listing_variants_by_product_ids,
     fetch_product_metadata_map,
+    fetch_delivery_flags_by_product_ids,
 )
 
 def normalize_listing_query(query_params):
@@ -117,13 +118,21 @@ class ProductListView(APIView):
             target_cat_ids = get_category_and_descendant_ids(category_id)
             qs = qs.filter(category_id__in=target_cat_ids)
 
-        # Search filter
+        # Search filter (name, brand, slug, tags)
         if search_query:
             qs = qs.filter(
                 Q(name__icontains=search_query) |
                 Q(brand__icontains=search_query) |
-                Q(slug__icontains=search_query)
+                Q(slug__icontains=search_query) |
+                Q(category__name__icontains=search_query)
             )
+
+        is_new_param = str(request.query_params.get("isNew") or "").strip().lower() in ("true", "1")
+        on_sale_param = str(request.query_params.get("onSale") or "").strip().lower() in ("true", "1")
+        if is_new_param:
+            qs = qs.filter(is_new=True)
+        if on_sale_param:
+            qs = qs.filter(mrp__isnull=False, selling_price__lt=F("mrp"))
 
         # Active products only if status field exists
         qs = qs.filter(Q(status="active") | Q(status__isnull=True))
@@ -152,18 +161,33 @@ class ProductListView(APIView):
         products = list(qs[start_idx:end_idx])
         product_ids = [p.id for p in products]
 
-        # Ultra-fast batch fetch: Only fetch variants & inventory stock for the batch!
+        # Ultra-fast batch fetch: Only fetch variants, inventory stock & delivery flags for the batch!
         variants_map = fetch_listing_variants_by_product_ids(product_ids) if product_ids else {}
-        stock_map = {
-            i.product_id: i.stock_quantity
+        inv_map = {
+            i.product_id: i
             for i in ProductInventory.objects.filter(product_id__in=product_ids)
         } if product_ids else {}
+        delivery_map = fetch_delivery_flags_by_product_ids(product_ids) if product_ids else {}
 
         data_list = []
         for p in products:
             vars_list = variants_map.get(p.id)
-            stock_qty = stock_map.get(p.id, 0)
-            data_list.append(to_listing_api_product(p, vars_list, stock_qty))
+            inv_row = inv_map.get(p.id)
+            stock_qty = inv_row.stock_quantity if inv_row else 0
+            low_thr = (
+                inv_row.low_stock_threshold
+                if inv_row and inv_row.low_stock_threshold is not None
+                else 5
+            )
+            data_list.append(
+                to_listing_api_product(
+                    p,
+                    vars_list,
+                    stock_qty,
+                    shipping_info=delivery_map.get(p.id),
+                    low_stock_threshold=low_thr,
+                )
+            )
 
         pagination_meta = {
             "page": page,

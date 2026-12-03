@@ -1,11 +1,25 @@
+import os
+import hmac
+import hashlib
 import time
 import random
+from django.db import transaction
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from middlewares.authenticate import IsAuthenticatedCustom
-from db.models import Order, OrderItem, Address, ProductVariant, VariantSize, ProductInventory, Profile
+from db.models import (
+    Order,
+    OrderItem,
+    Address,
+    Product,
+    ProductVariant,
+    VariantSize,
+    ProductInventory,
+    Profile,
+)
+from utils.product_helpers import fetch_delivery_flags_by_product_ids, resolve_category_info
 from routes.orders.order_helpers import (
     normalize_payment_status,
     normalize_order_status,
@@ -14,8 +28,10 @@ from routes.orders.order_helpers import (
 )
 from routes.addresses.views import format_address
 from config.product_cache import (
+    ENV_PREFIX,
     invalidate_product_cache,
     invalidate_catalog_cache,
+    invalidate_dashboard_cache,
     get_cache,
     set_cache,
     invalidate_user_orders_cache,
@@ -94,83 +110,240 @@ class OrderCreateView(APIView):
 
         norm_pm = str(payment_method).upper()
         norm_ps = "Paid" if norm_pm == "RAZORPAY" else "Pending"
-        norm_os = "Placed" if norm_pm == "RAZORPAY" else "Pending"
+        norm_os = "Placed"
 
-        order_id = str(int(time.time() * 1000)) + str(random.randint(100, 999))
+        rzp_order_id = body.get("razorpayOrderId")
+        rzp_payment_id = body.get("razorpayPaymentId")
+        rzp_signature = body.get("razorpaySignature")
 
-        timeline = [
-            build_timeline_entry("Placed", f"Order placed via {payment_method}", actor="customer")
-        ]
+        if norm_pm == "RAZORPAY":
+            if not rzp_order_id or not rzp_payment_id:
+                return Response(
+                    {
+                        "success": False,
+                        "code": "RAZORPAY_PAYMENT_MISSING",
+                        "message": "Razorpay payment reference is required before creating a prepaid order.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            existing_order = Order.objects.filter(razorpay_payment_id=rzp_payment_id).first()
+            if existing_order:
+                if str(existing_order.user_id) == str(effective_uid):
+                    return Response(
+                        {
+                            "success": True,
+                            "message": "Order already recorded for this payment.",
+                            "data": serialize_customer_order(existing_order),
+                        },
+                        status=status.HTTP_200_OK,
+                    )
+                return Response(
+                    {"success": False, "message": "Duplicate payment reference."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            rzp_secret = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+            if rzp_signature and rzp_secret:
+                msg = f"{rzp_order_id}|{rzp_payment_id}".encode("utf-8")
+                expected = hmac.new(rzp_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+                if not hmac.compare_digest(expected, str(rzp_signature).strip()):
+                    return Response(
+                        {
+                            "success": False,
+                            "code": "INVALID_PAYMENT_SIGNATURE",
+                            "message": "Invalid Razorpay payment signature.",
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
-        order = Order.objects.create(
-            id=order_id,
-            user_id=effective_uid,
-            address_id=address_id,
-            payment_method=payment_method,
-            payment_status=norm_ps,
-            order_status=norm_os,
-            total_amount=total_amount,
-            razorpay_order_id=body.get("razorpayOrderId"),
-            razorpay_payment_id=body.get("razorpayPaymentId"),
-            timeline=timeline,
-            notes=[],
-            shipment={},
-            refunds=[]
-        )
+        try:
+            client_total = float(total_amount)
+        except (TypeError, ValueError):
+            return Response(
+                {"success": False, "message": "Invalid totalAmount."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
+        order = None
         ordered_snapshot_items = []
         affected_product_ids = set()
 
-        for it in items:
-            raw_var_id = it.get("variantId") or it.get("variant_id") or it.get("id")
-            qty = int(it.get("quantity", 1))
-            price = float(it.get("price") or it.get("priceAtPurchase") or it.get("sellingPrice") or 0)
-            sz_name = it.get("selectedSize") or it.get("size") or it.get("sizeName") or ""
+        with transaction.atomic():
+            resolved_items = []
+            computed_subtotal = 0.0
+            total_qty = 0
 
-            if raw_var_id:
+            for it in items:
+                raw_var_id = it.get("variantId") or it.get("variant_id")
+                raw_prod_id = it.get("productId") or it.get("product_id") or it.get("id")
                 try:
-                    var_id = int(raw_var_id)
-                    OrderItem.objects.create(
-                        order=order,
-                        variant_id=var_id,
-                        quantity=qty,
-                        price_at_purchase=price,
-                        size_name=sz_name or None,
+                    qty = int(it.get("quantity", 1))
+                except (TypeError, ValueError):
+                    qty = 0
+                if qty < 1:
+                    return Response(
+                        {"success": False, "message": "Item quantity must be at least 1."},
+                        status=status.HTTP_400_BAD_REQUEST,
                     )
-                    variant_row = ProductVariant.objects.filter(id=var_id).first()
-                    prod_id = variant_row.product_id if variant_row else None
-                    if prod_id:
-                        affected_product_ids.add(prod_id)
+                sz_name = str(it.get("selectedSize") or it.get("size") or it.get("sizeName") or "").strip()
 
-                    # Deduct VariantSize stock
-                    if sz_name:
-                        vs = VariantSize.objects.filter(variant_id=var_id, size_name__iexact=str(sz_name).strip()).first()
-                        if vs:
-                            vs.stock = max(0, (vs.stock or 0) - qty)
-                            vs.save(update_fields=["stock"])
+                variant_row = None
+                if raw_var_id:
+                    try:
+                        variant_row = (
+                            ProductVariant.objects.select_for_update()
+                            .select_related("product")
+                            .filter(id=int(raw_var_id))
+                            .first()
+                        )
+                    except (TypeError, ValueError):
+                        variant_row = None
+                if variant_row is None and raw_prod_id:
+                    try:
+                        variant_row = (
+                            ProductVariant.objects.select_for_update()
+                            .select_related("product")
+                            .filter(product_id=int(raw_prod_id))
+                            .order_by("sort_order", "id")
+                            .first()
+                        )
+                    except (TypeError, ValueError):
+                        variant_row = None
 
-                    # Deduct ProductVariant stock
-                    if variant_row:
-                        curr_stock = variant_row.stock or 0
-                        variant_row.stock = max(0, curr_stock - qty)
-                        variant_row.save(update_fields=["stock"])
+                if not variant_row:
+                    return Response(
+                        {"success": False, "message": "One or more ordered products are no longer available."},
+                        status=status.HTTP_404_NOT_FOUND,
+                    )
 
-                    # Deduct ProductInventory stock_quantity
-                    if prod_id:
-                        inv = ProductInventory.objects.filter(product_id=prod_id).first()
-                        if inv:
-                            inv.stock_quantity = max(0, (inv.stock_quantity or 0) - qty)
-                            inv.save(update_fields=["stock_quantity"])
+                prod_row = variant_row.product
+                prod_id = variant_row.product_id
+                if prod_row and str(prod_row.status or "active").lower() in ("draft", "archived", "inactive"):
+                    return Response(
+                        {"success": False, "message": f"{prod_row.name} is currently unavailable."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
 
-                    ordered_snapshot_items.append({
-                        "variant_id": var_id,
-                        "product_id": prod_id,
-                        "size": sz_name,
-                        "quantity": qty,
-                        "price": price,
-                    })
-                except Exception as var_err:
-                    print(f"Error processing order item variant {raw_var_id}:", var_err)
+                # Check & lock VariantSize row when applicable
+                vs_row = None
+                if sz_name and sz_name.upper() != "N/A":
+                    vs_row = (
+                        VariantSize.objects.select_for_update()
+                        .filter(variant_id=variant_row.id, size_name__iexact=sz_name)
+                        .first()
+                    )
+
+                if vs_row is not None:
+                    avail_sz = int(vs_row.stock or 0)
+                    if avail_sz < qty:
+                        prod_label = prod_row.name if prod_row else f"Product #{prod_id}"
+                        return Response(
+                            {
+                                "success": False,
+                                "code": "INSUFFICIENT_STOCK",
+                                "message": f"Only {avail_sz} pc(s) available for {prod_label} (Size {sz_name}).",
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
+                else:
+                    avail_var = int(variant_row.stock or 0)
+                    if avail_var < qty:
+                        prod_label = prod_row.name if prod_row else f"Product #{prod_id}"
+                        return Response(
+                            {
+                                "success": False,
+                                "code": "INSUFFICIENT_STOCK",
+                                "message": f"Only {avail_var} pc(s) available for {prod_label}.",
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
+
+                # Authoritative server-side unit price lookup (size price -> variant price -> product price)
+                unit_price = None
+                if vs_row is not None and vs_row.price is not None and float(vs_row.price) > 0:
+                    unit_price = float(vs_row.price)
+                if (unit_price is None or unit_price <= 0) and variant_row.price is not None and float(variant_row.price) > 0:
+                    unit_price = float(variant_row.price)
+                if (unit_price is None or unit_price <= 0) and prod_row and prod_row.selling_price is not None:
+                    unit_price = float(prod_row.selling_price)
+                unit_price = float(unit_price or 0)
+
+                computed_subtotal += unit_price * qty
+                total_qty += qty
+                if prod_id:
+                    affected_product_ids.add(prod_id)
+                resolved_items.append((variant_row, vs_row, prod_id, sz_name, qty, unit_price))
+
+            # Authoritative delivery fee check
+            delivery_flags = fetch_delivery_flags_by_product_ids(list(affected_product_ids)) if affected_product_ids else {}
+            any_free_delivery = any(
+                bool(delivery_flags.get(pid, {}).get("isFreeDelivery"))
+                or str(delivery_flags.get(pid, {}).get("shippingClass") or "").strip().lower() == "free shipping"
+                for pid in affected_product_ids
+            )
+            server_shipping = 0.0 if (any_free_delivery or total_qty > 1 or total_qty == 0) else 50.0
+            authoritative_total = round(computed_subtotal + server_shipping, 2)
+
+            if abs(client_total - authoritative_total) > 2.0:
+                return Response(
+                    {
+                        "success": False,
+                        "code": "PRICE_MISMATCH",
+                        "message": f"Order total mismatch (expected ₹{authoritative_total:.0f}, received ₹{client_total:.0f}). Please refresh your bag.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            order_id = str(int(time.time() * 1000)) + str(random.randint(100, 999))
+            timeline = [
+                build_timeline_entry("Placed", f"Order placed via {payment_method}", actor="customer")
+            ]
+
+            order = Order.objects.create(
+                id=order_id,
+                user_id=effective_uid,
+                address_id=address_id,
+                payment_method=payment_method,
+                payment_status=norm_ps,
+                order_status=norm_os,
+                total_amount=authoritative_total,
+                razorpay_order_id=body.get("razorpayOrderId"),
+                razorpay_payment_id=body.get("razorpayPaymentId"),
+                timeline=timeline,
+                notes=[],
+                shipment={},
+                refunds=[]
+            )
+
+            for variant_row, vs_row, prod_id, sz_name, qty, unit_price in resolved_items:
+                OrderItem.objects.create(
+                    order=order,
+                    variant_id=variant_row.id,
+                    quantity=qty,
+                    price_at_purchase=unit_price,
+                    size_name=sz_name or None,
+                )
+
+                if vs_row is not None:
+                    vs_row.stock = max(0, int(vs_row.stock or 0) - qty)
+                    vs_row.save(update_fields=["stock"])
+
+                variant_row.stock = max(0, int(variant_row.stock or 0) - qty)
+                variant_row.save(update_fields=["stock"])
+
+                if prod_id:
+                    inv = ProductInventory.objects.select_for_update().filter(product_id=prod_id).first()
+                    if inv:
+                        inv.stock_quantity = max(0, int(inv.stock_quantity or 0) - qty)
+                        inv.stock_status = "in_stock" if inv.stock_quantity > 0 else "out_of_stock"
+                        inv.save(update_fields=["stock_quantity", "stock_status"])
+
+                ordered_snapshot_items.append({
+                    "variant_id": variant_row.id,
+                    "product_id": prod_id,
+                    "size": sz_name,
+                    "quantity": qty,
+                    "price": unit_price,
+                })
 
         if ordered_snapshot_items:
             notes = list(order.notes or [])
@@ -181,13 +354,13 @@ class OrderCreateView(APIView):
             order.notes = notes
             order.save(update_fields=["notes"])
 
-        # Clean up purchased items from user's Cart in database
+        # Clean up purchased items from user's Cart in database (skip if explicit direct buy without cartItemId)
         try:
             from db.models import Cart
             cart_item_ids = [it.get("cartItemId") or it.get("cart_item_id") for it in items if (it.get("cartItemId") or it.get("cart_item_id"))]
             if cart_item_ids:
                 Cart.objects.filter(id__in=cart_item_ids, user_id=effective_uid).delete()
-            else:
+            elif not bool(body.get("isDirectBuy")):
                 for it in items:
                     v_id = it.get("variantId") or it.get("variant_id") or it.get("id")
                     s_name = it.get("selectedSize") or it.get("size") or it.get("sizeName")
@@ -199,7 +372,7 @@ class OrderCreateView(APIView):
         except Exception as cart_del_err:
             print("Cart cleanup error on order creation:", cart_del_err)
 
-        # Invalidate caches for affected products & catalog
+        # Invalidate caches for affected products, catalog, dashboard & user orders
         for pid in affected_product_ids:
             try:
                 invalidate_product_cache(pid)
@@ -210,29 +383,15 @@ class OrderCreateView(APIView):
         except Exception:
             pass
         try:
+            invalidate_dashboard_cache()
+        except Exception:
+            pass
+        try:
             invalidate_user_orders_cache(order.user_id)
         except Exception:
             pass
 
-        formatted_order = {
-            "id": str(order.id),
-            "order_id": str(order.id),
-            "orderNumber": f"#{order.id}",
-            "userId": order.user_id,
-            "user_id": order.user_id,
-            "addressId": order.address_id,
-            "address_id": order.address_id,
-            "total_amount": float(order.total_amount),
-            "totalAmount": float(order.total_amount),
-            "payment_method": order.payment_method,
-            "paymentMethod": order.payment_method,
-            "payment_status": order.payment_status,
-            "paymentStatus": order.payment_status,
-            "order_status": order.order_status,
-            "orderStatus": order.order_status,
-            "createdAt": order.created_at.isoformat() if hasattr(order.created_at, "isoformat") else str(order.created_at),
-            "created_at": order.created_at.isoformat() if hasattr(order.created_at, "isoformat") else str(order.created_at),
-        }
+        formatted_order = serialize_customer_order(order)
 
         return Response({
             "success": True,
@@ -265,8 +424,8 @@ class MyOrdersListView(APIView):
                 "code": "TOKEN_MISSING",
                 "message": "Authentication required: Please provide a valid Bearer token or userId."
             }, status=status.HTTP_401_UNAUTHORIZED)
-        # 1. Check Redis Cache for instantaneous response (sub-2ms)
-        cache_key = f"user:orders:{user_id}"
+        # 1. Check Redis Cache for instantaneous response (environment-prefixed)
+        cache_key = f"{ENV_PREFIX}:user:orders:{user_id}"
         cached = get_cache(cache_key)
         if cached is not None:
             return Response({"success": True, "data": cached}, status=status.HTTP_200_OK)
@@ -287,79 +446,35 @@ class MyOrdersListView(APIView):
         for it in order_items:
             items_by_order.setdefault(it.order_id, []).append(it)
 
-        # 4. Collect unique variant_ids
-        variant_ids = list({it.variant_id for it in order_items if it.variant_id})
+        # 4. Preload images, sizes, variant/product-filter colors in 4 bulk queries
+        lookups = _preload_order_item_lookups(order_items)
 
-        # 5. Bulk Fetch Variant Images (1 query)
-        images_map = {}
-        if variant_ids:
-            for img in VariantImage.objects.filter(variant_id__in=variant_ids).order_by("variant_id", "sort_order"):
-                if img.variant_id not in images_map:
-                    images_map[img.variant_id] = img.image_url
-
-        # 6. Bulk Fetch Variant Sizes (1 query)
-        sizes_map = {}
-        if variant_ids:
-            for sz in VariantSize.objects.filter(variant_id__in=variant_ids):
-                if sz.variant_id not in sizes_map:
-                    sizes_map[sz.variant_id] = sz.size_name
-
-        # 7. Bulk Fetch Variant Colors (1 query)
-        colors_map = {}
-        if variant_ids:
-            pivots = VariantValuePivot.objects.filter(variant_id__in=variant_ids).select_related("variable_value")
-            for piv in pivots:
-                if piv.variant_id not in colors_map and piv.variable_value:
-                    colors_map[piv.variant_id] = piv.variable_value.label
-
-        # 8. Assemble formatted response in-memory in ~1ms
+        # 5. Assemble formatted response in-memory in ~1ms
         data = []
         for o in orders:
             o_items = items_by_order.get(o.id, [])
-            formatted_items = []
-            for it in o_items:
-                v = it.variant
-                prod = v.product if v else None
-                img_url = images_map.get(it.variant_id, "")
-                selected_size = it.size_name or "Standard"
-                if selected_size == "Standard" and it.variant_id:
-                    selected_size = sizes_map.get(it.variant_id, "Standard")
-
-                selected_color = getattr(it, "color", None) or "Default"
-                if (selected_color == "Default" or not selected_color) and it.variant_id:
-                    selected_color = colors_map.get(it.variant_id, "Default")
-
-                title = prod.name if prod else "Product"
-                qty = int(it.quantity or 1)
-                price = float(it.price_at_purchase or 0.0)
-
-                formatted_items.append({
-                    "id": it.id,
-                    "variantId": it.variant_id,
-                    "productId": prod.id if prod else 0,
-                    "title": title,
-                    "name": title,
-                    "image": img_url,
-                    "quantity": qty,
-                    "price": price,
-                    "priceAtPurchase": price,
-                    "subtotal": price * qty,
-                    "selectedSize": selected_size,
-                    "selectedColor": selected_color,
-                    "productName": title,
-                })
+            formatted_items = [_format_customer_order_item(it, lookups) for it in o_items]
 
             addr_data = format_address(o.address)
+            subtotal_val = sum(x["subtotal"] for x in formatted_items)
+            total_val = float(o.total_amount)
+            refunds_list = list(o.refunds or [])
             data.append({
                 "id": o.id,
                 "orderNumber": f"#{o.id}",
                 "userId": o.user_id,
-                "totalAmount": float(o.total_amount),
+                "subtotal": subtotal_val,
+                "shippingFee": round(max(0.0, total_val - subtotal_val), 2),
+                "totalAmount": total_val,
                 "paymentMethod": o.payment_method,
                 "paymentStatus": o.payment_status,
                 "orderStatus": o.order_status,
+                "razorpayOrderId": o.razorpay_order_id,
+                "razorpayPaymentId": o.razorpay_payment_id,
                 "timeline": o.timeline,
                 "shipment": o.shipment,
+                "refunds": refunds_list,
+                "totalRefunded": round(sum(float(r.get("amount", 0) or 0) for r in refunds_list if isinstance(r, dict)), 2),
                 "address": addr_data,
                 "shippingAddress": addr_data,
                 "createdAt": o.created_at.isoformat() if hasattr(o.created_at, "isoformat") else str(o.created_at),
@@ -372,11 +487,137 @@ class MyOrdersListView(APIView):
 
         return Response({"success": True, "data": data}, status=status.HTTP_200_OK)
 
+
+def _preload_order_item_lookups(order_items):
+    """Bulk-fetches variant images, single sizes, variant colors, and ProductFilter colors."""
+    from db.models import VariantImage, VariantSize, VariantValuePivot, ProductFilter
+
+    variant_ids = list({it.variant_id for it in order_items if it.variant_id})
+    product_ids = list({
+        it.variant.product_id
+        for it in order_items
+        if it.variant and it.variant.product_id
+    })
+
+    images_map = {}
+    sizes_by_variant = {}
+    colors_map = {}
+    filter_color_by_pid = {}
+
+    if variant_ids:
+        for img in VariantImage.objects.filter(variant_id__in=variant_ids).order_by("variant_id", "sort_order"):
+            if img.variant_id not in images_map:
+                images_map[img.variant_id] = img.image_url
+        for sz in VariantSize.objects.filter(variant_id__in=variant_ids):
+            sizes_by_variant.setdefault(sz.variant_id, []).append(sz.size_name)
+        for piv in VariantValuePivot.objects.filter(variant_id__in=variant_ids).select_related("variable_value"):
+            if piv.variant_id not in colors_map and piv.variable_value:
+                colors_map[piv.variant_id] = piv.variable_value.label
+
+    if product_ids:
+        for pf in ProductFilter.objects.filter(product_id__in=product_ids).values("product_id", "color_family"):
+            if pf.get("color_family"):
+                filter_color_by_pid[pf["product_id"]] = pf["color_family"]
+
+    return {
+        "images_map": images_map,
+        "sizes_by_variant": sizes_by_variant,
+        "colors_map": colors_map,
+        "filter_color_by_pid": filter_color_by_pid,
+    }
+
+
+def _format_customer_order_item(it, lookups):
+    """Formats a single OrderItem with color fallback and canonical category/slug metadata."""
+    v = it.variant
+    prod = v.product if v else None
+    img_url = lookups["images_map"].get(it.variant_id, "")
+
+    selected_size = it.size_name or "Standard"
+    if selected_size == "Standard" and it.variant_id:
+        v_szs = lookups["sizes_by_variant"].get(it.variant_id, [])
+        if len(v_szs) == 1:
+            selected_size = v_szs[0]
+
+    selected_color = getattr(it, "color", None) or "Default"
+    if (selected_color == "Default" or not selected_color) and it.variant_id:
+        selected_color = lookups["colors_map"].get(it.variant_id, "")
+    if (not selected_color or selected_color == "Default") and prod:
+        selected_color = lookups["filter_color_by_pid"].get(prod.id, "Default")
+    if not selected_color:
+        selected_color = "Default"
+
+    cat_info = resolve_category_info(prod) if prod else {}
+    title = prod.name if prod else "Product"
+    qty = int(it.quantity or 1)
+    price = float(it.price_at_purchase or 0.0)
+
+    return {
+        "id": it.id,
+        "variantId": it.variant_id,
+        "productId": prod.id if prod else 0,
+        "slug": getattr(prod, "slug", None) if prod else None,
+        "categorySlug": cat_info.get("categorySlug"),
+        "rootCategorySlug": cat_info.get("rootCategorySlug"),
+        "title": title,
+        "name": title,
+        "image": img_url,
+        "quantity": qty,
+        "price": price,
+        "priceAtPurchase": price,
+        "subtotal": price * qty,
+        "lineTotal": price * qty,
+        "selectedSize": selected_size,
+        "selectedColor": selected_color,
+        "productName": title,
+    }
+
+
+def serialize_customer_order(order):
+    """Serializes a single Order object with full items, timeline, shipment, refunds & address for Storefront."""
+    items = list(OrderItem.objects.filter(order=order).select_related("variant__product"))
+    lookups = _preload_order_item_lookups(items)
+    formatted_items = [_format_customer_order_item(it, lookups) for it in items]
+
+    addr_data = format_address(order.address)
+    subtotal_val = sum(x["subtotal"] for x in formatted_items)
+    total_val = float(order.total_amount or 0.0)
+    refunds_list = list(order.refunds or [])
+    return {
+        "id": str(order.id),
+        "order_id": str(order.id),
+        "orderNumber": f"#{order.id}",
+        "userId": order.user_id,
+        "addressId": order.address_id,
+        "subtotal": subtotal_val,
+        "shippingFee": round(max(0.0, total_val - subtotal_val), 2),
+        "totalAmount": total_val,
+        "total_amount": total_val,
+        "paymentMethod": order.payment_method,
+        "payment_method": order.payment_method,
+        "paymentStatus": order.payment_status,
+        "payment_status": order.payment_status,
+        "orderStatus": order.order_status,
+        "order_status": order.order_status,
+        "razorpayOrderId": order.razorpay_order_id,
+        "razorpayPaymentId": order.razorpay_payment_id,
+        "timeline": order.timeline or [],
+        "shipment": order.shipment or {},
+        "refunds": refunds_list,
+        "totalRefunded": round(sum(float(r.get("amount", 0) or 0) for r in refunds_list if isinstance(r, dict)), 2),
+        "address": addr_data,
+        "shippingAddress": addr_data,
+        "createdAt": order.created_at.isoformat() if hasattr(order.created_at, "isoformat") else str(order.created_at),
+        "created_at": order.created_at.isoformat() if hasattr(order.created_at, "isoformat") else str(order.created_at),
+        "items": formatted_items,
+        "products": formatted_items,
+    }
+
+
 class OrderDetailView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, order_id):
-        from db.models import VariantImage, VariantSize, VariantValuePivot
         order = Order.objects.filter(id=order_id).select_related("address").first()
         if not order:
             return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
@@ -394,72 +635,13 @@ class OrderDetailView(APIView):
         if not is_admin and str(order.user_id) != req_uid:
             return Response({"success": False, "message": "Forbidden: Cannot access another user's order."}, status=status.HTTP_403_FORBIDDEN)
 
-        items = OrderItem.objects.filter(order=order).select_related("variant__product")
-        formatted_items = []
-        for it in items:
-            v = it.variant
-            prod = v.product if v else None
-            img_url = ""
-            if v:
-                img = VariantImage.objects.filter(variant_id=v.id).order_by("sort_order").first()
-                if img:
-                    img_url = img.image_url
-            selected_size = it.size_name or "Standard"
-            if selected_size == "Standard" and v:
-                sz = VariantSize.objects.filter(variant_id=v.id).first()
-                if sz:
-                    selected_size = sz.size_name
-            selected_color = "Default"
-            if v:
-                piv = VariantValuePivot.objects.filter(variant_id=v.id).select_related("variable_value").first()
-                if piv and piv.variable_value:
-                    selected_color = piv.variable_value.label
-
-            title = prod.name if prod else "Product"
-            qty = int(it.quantity or 1)
-            price = float(it.price_at_purchase or 0.0)
-
-            formatted_items.append({
-                "id": it.id,
-                "variantId": it.variant_id,
-                "productId": prod.id if prod else 0,
-                "title": title,
-                "name": title,
-                "image": img_url,
-                "quantity": qty,
-                "price": price,
-                "priceAtPurchase": price,
-                "subtotal": price * qty,
-                "lineTotal": price * qty,
-                "selectedSize": selected_size,
-                "selectedColor": selected_color,
-                "productName": title,
-            })
-
-        addr_data = format_address(order.address)
-        data = {
-            "id": order.id,
-            "orderNumber": f"#{order.id}",
-            "userId": order.user_id,
-            "totalAmount": float(order.total_amount),
-            "paymentMethod": order.payment_method,
-            "paymentStatus": order.payment_status,
-            "orderStatus": order.order_status,
-            "timeline": order.timeline,
-            "shipment": order.shipment,
-            "address": addr_data,
-            "shippingAddress": addr_data,
-            "createdAt": order.created_at.isoformat() if hasattr(order.created_at, "isoformat") else str(order.created_at),
-            "items": formatted_items,
-            "products": formatted_items,
-        }
-        return Response({"success": True, "data": data}, status=status.HTTP_200_OK)
+        return Response({"success": True, "data": serialize_customer_order(order)}, status=status.HTTP_200_OK)
 
 class OrderCancelView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request, order_id):
-        order = Order.objects.filter(id=order_id).first()
+        order = Order.objects.filter(id=order_id).select_related("address").first()
         if not order:
             return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -471,26 +653,33 @@ class OrderCancelView(APIView):
         if not is_admin and str(order.user_id) != req_uid:
             return Response({"success": False, "message": "Forbidden: Cannot cancel another user's order."}, status=status.HTTP_403_FORBIDDEN)
 
-        if order.order_status in ("Shipped", "Out for Delivery", "Delivered", "Cancelled", "Refunded"):
+        if order.order_status in ("Shipped", "Out for Delivery", "Delivered", "Cancelled", "Return Requested", "Refunded"):
             return Response({"success": False, "message": f"Order cannot be cancelled in status: {order.order_status}"}, status=status.HTTP_400_BAD_REQUEST)
 
+        reason = str((request.data or {}).get("reason") or "").strip()
+        msg = f"Order cancelled by customer: {reason}" if reason else "Order cancelled by customer"
         order.order_status = "Cancelled"
         timeline = list(order.timeline or [])
-        timeline.append(build_timeline_entry("Cancelled", "Order cancelled by customer", actor="customer"))
+        timeline.append(build_timeline_entry("Cancelled", msg, actor="customer"))
         order.timeline = timeline
         order.save()
 
         # Restore inventory
         restock_order(order, actor="customer")
         invalidate_user_orders_cache(order.user_id)
+        invalidate_dashboard_cache()
 
-        return Response({"success": True, "message": "Order cancelled successfully.", "data": {"id": order.id, "status": "Cancelled"}}, status=status.HTTP_200_OK)
+        return Response({
+            "success": True,
+            "message": "Order cancelled successfully.",
+            "data": serialize_customer_order(order),
+        }, status=status.HTTP_200_OK)
 
 class OrderReturnView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request, order_id):
-        order = Order.objects.filter(id=order_id).first()
+        order = Order.objects.filter(id=order_id).select_related("address").first()
         if not order:
             return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -505,11 +694,19 @@ class OrderReturnView(APIView):
         if order.order_status != "Delivered":
             return Response({"success": False, "message": "Only delivered orders can be returned."}, status=status.HTTP_400_BAD_REQUEST)
 
+        reason = str((request.data or {}).get("reason") or "").strip()
+        msg = f"Return requested by customer: {reason}" if reason else "Customer requested return"
+        order.order_status = "Return Requested"
         timeline = list(order.timeline or [])
-        timeline.append(build_timeline_entry("Return Requested", "Customer requested return", actor="customer"))
+        timeline.append(build_timeline_entry("Return Requested", msg, actor="customer"))
         order.timeline = timeline
         order.save()
         invalidate_user_orders_cache(order.user_id)
+        invalidate_dashboard_cache()
 
-        return Response({"success": True, "message": "Return request submitted successfully.", "data": {"id": order.id}}, status=status.HTTP_200_OK)
+        return Response({
+            "success": True,
+            "message": "Return request submitted successfully.",
+            "data": serialize_customer_order(order),
+        }, status=status.HTTP_200_OK)
 

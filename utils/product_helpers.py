@@ -337,6 +337,14 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
     package_contents = to_list(desc_meta.get("package_contents")) if desc_meta else []
 
     # Enrich variant sizes with size-specific pricing if present
+    def _to_num(val, fallback=None):
+        if val is None or str(val).strip() == "":
+            return fallback
+        try:
+            return float(val)
+        except (ValueError, TypeError):
+            return fallback
+
     if formatted_variants:
         for v_idx, v in enumerate(formatted_variants):
             v_sizes = v.get("sizes")
@@ -354,14 +362,51 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
                         if s_label and s_label in v_sz_pricing:
                             sp_info = v_sz_pricing[s_label]
                             if isinstance(sp_info, dict):
-                                if sp_info.get("price") is not None:
-                                    s["price"] = sp_info["price"]
-                                if sp_info.get("mrp") is not None:
-                                    s["mrp"] = sp_info["mrp"]
-                                if sp_info.get("costPrice") is not None:
-                                    s["costPrice"] = sp_info["costPrice"]
-                                if sp_info.get("sku") is not None:
+                                num_p = _to_num(sp_info.get("price"))
+                                num_m = _to_num(sp_info.get("mrp"))
+                                num_c = _to_num(sp_info.get("costPrice"))
+                                if num_p is not None:
+                                    s["price"] = num_p
+                                if num_m is not None:
+                                    s["mrp"] = num_m
+                                if include_cost_price and num_c is not None:
+                                    s["costPrice"] = num_c
+                                if sp_info.get("sku"):
                                     s["sku"] = sp_info["sku"]
+                        if not include_cost_price:
+                            s.pop("costPrice", None)
+            if not include_cost_price:
+                v.pop("costPrice", None)
+
+    def _sanitize_size_pricing_map(sp_map):
+        if not isinstance(sp_map, dict) or include_cost_price:
+            return sp_map
+        cleaned = {}
+        for k, val in sp_map.items():
+            if isinstance(val, dict):
+                copy_v = dict(val)
+                copy_v.pop("costPrice", None)
+                cleaned[k] = copy_v
+            else:
+                cleaned[k] = val
+        return cleaned
+
+    def _sanitize_variant_size_pricing_map(vsp_map):
+        if not isinstance(vsp_map, dict) or include_cost_price:
+            return vsp_map
+        return {k: _sanitize_size_pricing_map(v) for k, v in vsp_map.items()}
+
+    is_free_delivery_flag = False
+    if ship_meta and ship_meta.get("isFreeDelivery") is True:
+        is_free_delivery_flag = True
+    if isinstance(parsed_spec_data, list):
+        for item in parsed_spec_data:
+            if isinstance(item, dict) and item.get("key") == "_is_free_delivery":
+                if str(item.get("value")).lower() in ("true", "1", "yes"):
+                    is_free_delivery_flag = True
+    if ship_meta is not None:
+        ship_meta = dict(ship_meta)
+        ship_meta["isFreeDelivery"] = is_free_delivery_flag
 
     cat_info = resolve_category_info(row)
 
@@ -417,6 +462,7 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
         "pricingMode": row.pricing_mode or "same_price",
         "discount": discount,
         "stock": total_stock,
+        "lowStockThreshold": int(inv_meta.get("lowStockThreshold") if inv_meta and inv_meta.get("lowStockThreshold") is not None else 5),
         "image": primary_image,
         "rating": float(getattr(row, "rating_cache", 0) or 0),
         "isNew": bool(row.is_new),
@@ -437,8 +483,9 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
         "packageWeight": package_weight_str,
         "sku": inv_meta.get("sku") if inv_meta else None,
         "sizeMeasurements": size_measurements,
-        "sizePricing": size_pricing,
-        "variantSizePricing": variant_size_pricing,
+        "sizePricing": _sanitize_size_pricing_map(size_pricing),
+        "variantSizePricing": _sanitize_variant_size_pricing_map(variant_size_pricing),
+        "isFreeDelivery": is_free_delivery_flag,
         "color": color_family_val,
         "colorFamily": color_family_val,
         "selectedColor": color_family_val,
@@ -592,29 +639,40 @@ def fetch_product_metadata_map(product_ids):
             meta["inventory"] = {
                 "sku": i.sku,
                 "manage_stock": i.manage_stock,
+                "manageStock": i.manage_stock,
                 "stock_quantity": i.stock_quantity,
+                "stockQuantity": i.stock_quantity,
                 "low_stock_threshold": i.low_stock_threshold,
+                "lowStockThreshold": i.low_stock_threshold,
                 "stock_status": i.stock_status,
+                "stockStatus": i.stock_status,
             }
         p = policies.get(pid)
         if p:
             badges_list = to_list(p.service_badges)
             meta["policies"] = {
                 "return_policy": p.return_policy,
+                "returnPolicy": p.return_policy,
                 "warranty_period": p.warranty_period,
+                "warrantyPeriod": p.warranty_period,
                 "service_badges": badges_list,
                 "serviceBadges": badges_list,
             }
         s = shipping.get(pid)
         if s:
+            sc = s.shipping_class or "Standard"
+            is_free_ship = sc.strip().lower() == "free shipping"
             meta["shipping"] = {
                 "weight": float(s.weight) if s.weight else None,
                 "length": float(s.length) if s.length else None,
                 "width": float(s.width) if s.width else None,
                 "height": float(s.height) if s.height else None,
-                "shipping_class": s.shipping_class,
+                "shipping_class": sc,
+                "shippingClass": sc,
                 "package_type": s.package_type,
+                "packageType": s.package_type,
                 "fragile": s.fragile,
+                "isFreeDelivery": is_free_ship,
             }
         f = filters.get(pid)
         if f:
@@ -703,7 +761,51 @@ def fetch_listing_variants_by_product_ids(product_ids):
 
     return res_map
 
-def to_listing_api_product(row, variants=None, default_stock=0, include_cost_price=False):
+def fetch_delivery_flags_by_product_ids(product_ids):
+    """
+    Lightweight batch helper for product cards & cart items: returns
+    {product_id: {"shippingClass": str, "isFreeDelivery": bool}}.
+    """
+    if not product_ids:
+        return {}
+    ship_rows = {
+        s["product_id"]: (s.get("shipping_class") or "Standard")
+        for s in ProductShipping.objects.filter(product_id__in=product_ids).values("product_id", "shipping_class")
+    }
+    free_spec_map = {}
+    for d in ProductDescription.objects.filter(product_id__in=product_ids).values("product_id", "specifications"):
+        raw_specs = d.get("specifications")
+        specs = raw_specs
+        if isinstance(raw_specs, str):
+            try:
+                specs = json.loads(raw_specs)
+            except Exception:
+                specs = None
+        if isinstance(specs, list):
+            for item in specs:
+                if isinstance(item, dict) and item.get("key") == "_is_free_delivery":
+                    if str(item.get("value")).lower() in ("true", "1", "yes"):
+                        free_spec_map[d["product_id"]] = True
+                    break
+    res = {}
+    for pid in product_ids:
+        sc = ship_rows.get(pid) or "Standard"
+        is_free = bool(free_spec_map.get(pid)) or sc.strip().lower() == "free shipping"
+        res[pid] = {
+            "shippingClass": sc,
+            "isFreeDelivery": is_free,
+        }
+    return res
+
+
+def to_listing_api_product(
+    row,
+    variants=None,
+    default_stock=0,
+    include_cost_price=False,
+    shipping_info=None,
+    low_stock_threshold=5,
+):
     """
     High-performance, lean serializer for storefront product cards.
     Omits heavy metadata (wash_care, SEO, shipping, tax) to minimize payload and DB overhead.
@@ -761,6 +863,9 @@ def to_listing_api_product(row, variants=None, default_stock=0, include_cost_pri
             color_val = v["color"]
             break
 
+    ship_class = (shipping_info or {}).get("shippingClass") or "Standard"
+    is_free_delivery = bool((shipping_info or {}).get("isFreeDelivery")) or ship_class.strip().lower() == "free shipping"
+
     return {
         "id": row.id,
         "name": row.name,
@@ -781,6 +886,7 @@ def to_listing_api_product(row, variants=None, default_stock=0, include_cost_pri
         "pricingMode": row.pricing_mode or "same_price",
         "discount": discount,
         "stock": total_stock,
+        "lowStockThreshold": int(low_stock_threshold if low_stock_threshold is not None else 5),
         "image": primary_image,
         "rating": float(getattr(row, "rating_cache", 0) or 0),
         "isNew": bool(row.is_new),
@@ -790,6 +896,12 @@ def to_listing_api_product(row, variants=None, default_stock=0, include_cost_pri
         "status": row.status or "active",
         "catalogStatus": row.status or "active",
         "videoUrl": row.video_url,
+        "isFreeDelivery": is_free_delivery,
+        "shippingClass": ship_class,
+        "shipping": {
+            "shippingClass": ship_class,
+            "isFreeDelivery": is_free_delivery,
+        },
         "createdAt": row.created_at.isoformat() if hasattr(row.created_at, "isoformat") else str(row.created_at),
         "variants": formatted_variants,
         "color": color_val,
@@ -872,6 +984,11 @@ def to_admin_lean_product(row, variants=None, inventory=None, include_cost_price
         total_stock = 0
 
     sku_val = inventory.sku if (inventory and inventory.sku) else None
+    low_stock_thr = (
+        int(inventory.low_stock_threshold)
+        if (inventory and inventory.low_stock_threshold is not None)
+        else 5
+    )
 
     if variant_list:
         base_price = min(float(v.get("price") or 0) for v in variant_list)
@@ -926,6 +1043,7 @@ def to_admin_lean_product(row, variants=None, inventory=None, include_cost_price
         "pricingMode": row.pricing_mode or "same_price",
         "discount": discount,
         "stock": total_stock,
+        "lowStockThreshold": low_stock_thr,
         "sku": sku_val,
         "image": primary_image,
         "rating": float(getattr(row, "rating_cache", 0) or 0),

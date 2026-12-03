@@ -1,19 +1,21 @@
 from datetime import datetime, timezone
 
 ORDER_STATUSES = [
-    "Pending", "Placed", "Shipped", "Out for Delivery",
-    "Delivered", "Cancelled", "Refunded"
+    "Pending", "Placed", "Confirmed", "Shipped", "Out for Delivery",
+    "Delivered", "Cancelled", "Return Requested", "Refunded"
 ]
 
-PAYMENT_STATUSES = ["Pending", "Paid", "Failed", "Refunded"]
+PAYMENT_STATUSES = ["Pending", "Paid", "Failed", "Partially Refunded", "Refunded"]
 
 TRANSITIONS = {
-    "Pending": ["Placed", "Cancelled"],
-    "Placed": ["Shipped", "Cancelled"],
+    "Pending": ["Placed", "Confirmed", "Shipped", "Cancelled"],
+    "Placed": ["Confirmed", "Shipped", "Cancelled"],
+    "Confirmed": ["Shipped", "Cancelled"],
     "Shipped": ["Out for Delivery", "Delivered", "Cancelled"],
     "Out for Delivery": ["Delivered", "Cancelled"],
-    "Delivered": ["Refunded"],
-    "Cancelled": [],
+    "Delivered": ["Return Requested", "Refunded"],
+    "Return Requested": ["Refunded", "Delivered"],
+    "Cancelled": ["Refunded"],
     "Refunded": [],
 }
 
@@ -23,6 +25,7 @@ def normalize_payment_status(status_str: str) -> str:
     s = str(status_str).strip().lower()
     if s == "paid": return "Paid"
     if s == "failed": return "Failed"
+    if s in ("partially refunded", "partially_refunded"): return "Partially Refunded"
     if s == "refunded": return "Refunded"
     return "Pending"
 
@@ -39,12 +42,17 @@ def normalize_order_status(status_str: str) -> str:
     mapping = {
         "pending": "Pending",
         "placed": "Placed",
-        "packed": "Placed",
-        "processing": "Placed",
+        "packed": "Confirmed",
+        "processing": "Confirmed",
+        "confirmed": "Confirmed",
         "shipped": "Shipped",
         "out for delivery": "Out for Delivery",
+        "out_for_delivery": "Out for Delivery",
         "delivered": "Delivered",
         "cancelled": "Cancelled",
+        "return requested": "Return Requested",
+        "return_requested": "Return Requested",
+        "returned": "Return Requested",
         "refunded": "Refunded",
     }
     return mapping.get(s, "Pending")

@@ -2,7 +2,7 @@ import math
 import logging
 from decimal import Decimal, InvalidOperation
 from django.db import transaction, connection
-from django.db.models import Q
+from django.db.models import F, OuterRef, Q, Subquery
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
@@ -61,6 +61,95 @@ def parse_category_id(val):
         return None
     except (ValueError, TypeError):
         return None
+
+
+def _ensure_unique_slug(raw_slug, exclude_product_id=None):
+    base = slugify(raw_slug or "product") or "product"
+    candidate = base
+    suffix = 2
+    while True:
+        qs = Product.objects.filter(slug=candidate)
+        if exclude_product_id is not None:
+            qs = qs.exclude(id=exclude_product_id)
+        if not qs.exists():
+            return candidate
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+
+
+def _validate_product_payload(body, is_create=True):
+    """
+    Validates product payload and returns (errors_dict, first_message).
+    """
+    errors = {}
+    status_val = str(body.get("status") or "active").strip().lower()
+    is_partial_toggle = (not is_create) and ("status" in body) and not any(
+        k in body for k in ("name", "price", "sellingPrice", "mrp", "variants")
+    )
+    if is_partial_toggle:
+        if status_val not in ("active", "draft", "archived"):
+            errors["status"] = "Invalid status value."
+        return errors, next(iter(errors.values()), None)
+
+    if is_create or ("name" in body):
+        name = str(body.get("name") or "").strip()
+        if not name:
+            errors["name"] = "Product name is required."
+
+    if "categoryId" in body and body.get("categoryId") not in (None, "", 0, "0"):
+        raw_cat = body.get("categoryId")
+        if parse_category_id(raw_cat) is None:
+            errors["categoryId"] = f"Selected category ({raw_cat}) does not exist."
+
+    price_present = is_create or ("sellingPrice" in body) or ("price" in body)
+    raw_price = body.get("sellingPrice") if "sellingPrice" in body else body.get("price")
+    num_price = parse_decimal(raw_price) if price_present else None
+    raw_mrp = body.get("mrp")
+    num_mrp = parse_decimal(raw_mrp)
+
+    if price_present and raw_price is not None and raw_price != "":
+        if num_price is None or num_price < 0 or (num_price == 0 and status_val != "draft"):
+            errors["price"] = "Selling price must be greater than ₹0."
+    elif is_create and status_val != "draft" and not (body.get("variants") or []):
+        errors["price"] = "Selling price must be greater than ₹0."
+
+    if num_mrp is not None and num_mrp < 0:
+        errors["mrp"] = "MRP cannot be negative."
+    if num_price is not None and num_mrp is not None and num_mrp > 0 and num_price > num_mrp:
+        errors["price"] = "Selling price cannot be greater than MRP."
+
+    raw_stock = body.get("stock") if "stock" in body else body.get("stockQuantity")
+    if raw_stock is not None and str(raw_stock).strip() != "":
+        st_num = parse_int(raw_stock, default=0)
+        if st_num < 0:
+            errors["stock"] = "Stock quantity cannot be negative."
+
+    variants_in = body.get("variants")
+    if isinstance(variants_in, list):
+        for v_idx, v in enumerate(variants_in):
+            if not isinstance(v, dict):
+                continue
+            vp = parse_decimal(v.get("price"))
+            vm = parse_decimal(v.get("mrp"))
+            if vp is not None and (vp < 0 or (vp == 0 and status_val != "draft")):
+                errors[f"variants.{v_idx}.price"] = f"Variant #{v_idx + 1} selling price must be greater than ₹0."
+            if vp is not None and vm is not None and vm > 0 and vp > vm:
+                errors[f"variants.{v_idx}.price"] = f"Variant #{v_idx + 1} selling price cannot exceed MRP."
+            for s_idx, sz in enumerate(v.get("sizes") or []):
+                if not isinstance(sz, dict):
+                    continue
+                sp = parse_decimal(sz.get("price"))
+                sm = parse_decimal(sz.get("mrp"))
+                ss = parse_int(sz.get("stock"), default=0)
+                s_label = sz.get("size") or sz.get("sizeName") or f"#{s_idx + 1}"
+                if ss < 0:
+                    errors[f"sizes.{s_label}.stock"] = f"Size {s_label} stock cannot be negative."
+                if sp is not None and (sp < 0 or (sp == 0 and status_val != "draft")):
+                    errors[f"sizes.{s_label}.price"] = f"Size {s_label} selling price must be greater than ₹0."
+                if sp is not None and sm is not None and sm > 0 and sp > sm:
+                    errors[f"sizes.{s_label}.price"] = f"Size {s_label} selling price cannot exceed MRP."
+
+    return errors, next(iter(errors.values()), None)
 
 
 def save_product_metadata(product, body):
@@ -151,7 +240,13 @@ def save_product_metadata(product, body):
                 label = attr_key_names.get(k, k.replace("_", " ").title())
                 filter_specs.append({"key": label, "value": val_str})
 
-    if short_desc or full_desc or highlights or specifications or wash_care or package_contents or size_measurements or size_pricing or variant_size_pricing or filter_specs:
+    ship_meta_in = body.get("shipping") or {}
+    has_free_deliv_flag = "isFreeDelivery" in ship_meta_in or "isFreeDelivery" in body
+    is_free_delivery_val = bool(
+        ship_meta_in.get("isFreeDelivery") if "isFreeDelivery" in ship_meta_in else body.get("isFreeDelivery", False)
+    )
+
+    if short_desc or full_desc or highlights or specifications or wash_care or package_contents or size_measurements or size_pricing or variant_size_pricing or filter_specs or has_free_deliv_flag:
         d, _ = ProductDescription.objects.get_or_create(product=product)
         if short_desc is not None:
             d.short_description = str(short_desc).strip() or None
@@ -166,10 +261,19 @@ def save_product_metadata(product, body):
                 clean_specs.append(fsp)
 
         # Existing specifications mapping to prevent wiping out data during partial updates
-        existing_specs = to_spec_list(d.specifications) if d.specifications else []
-        existing_map = {esp.get("key"): esp.get("value") for esp in existing_specs if isinstance(esp, dict)}
+        raw_existing_specs = d.specifications if isinstance(d.specifications, list) else []
+        existing_map = {}
+        for esp in raw_existing_specs:
+            if isinstance(esp, dict) and esp.get("key") is not None:
+                existing_map[esp.get("key")] = esp.get("value")
 
         import json
+        if has_free_deliv_flag:
+            clean_specs = [sp for sp in clean_specs if sp.get("key") != "_is_free_delivery"]
+            clean_specs.append({"key": "_is_free_delivery", "value": "true" if is_free_delivery_val else "false"})
+        elif "_is_free_delivery" in existing_map:
+            clean_specs.append({"key": "_is_free_delivery", "value": existing_map["_is_free_delivery"]})
+
         if size_measurements and isinstance(size_measurements, dict):
             clean_specs = [sp for sp in clean_specs if sp.get("key") != "_size_measurements"]
             clean_specs.append({"key": "_size_measurements", "value": json.dumps(size_measurements)})
@@ -473,21 +577,50 @@ class AdminProductListView(APIView):
         category_id = request.query_params.get("categoryId")
         search = request.query_params.get("search")
         status_filter = request.query_params.get("status")
+        brand_filter = (request.query_params.get("brand") or "").strip()
+        sort_by = (request.query_params.get("sort") or "newest").strip().lower()
+        low_stock_only = str(request.query_params.get("lowStock") or "").strip().lower() in ("true", "1")
         refresh = str(request.query_params.get("refresh", "false")).lower() in ("true", "1")
 
-        cache_query_hash = f"cat={category_id or 'all'}&page={page}&limit={limit}&s={search or 'none'}&st={status_filter or 'all'}"
+        cache_query_hash = (
+            f"cat={category_id or 'all'}&page={page}&limit={limit}"
+            f"&s={search or 'none'}&st={status_filter or 'all'}"
+            f"&br={brand_filter or 'all'}&sort={sort_by}&low={1 if low_stock_only else 0}"
+        )
         if not refresh:
             cached = get_admin_product_list_cache(cache_query_hash)
             if cached is not None:
                 return Response(cached, status=status.HTTP_200_OK)
 
-        qs = Product.objects.all().order_by("-id")
+        qs = Product.objects.all()
         if category_id:
             qs = qs.filter(category_id=category_id)
         if search:
             qs = qs.filter(name__icontains=search)
         if status_filter and str(status_filter).strip().lower() not in ("all", ""):
             qs = qs.filter(status=str(status_filter).strip().lower())
+        if brand_filter:
+            qs = qs.filter(brand__iexact=brand_filter)
+        if low_stock_only:
+            low_pids = list(
+                ProductInventory.objects.filter(
+                    stock_quantity__lte=F("low_stock_threshold")
+                ).values_list("product_id", flat=True)
+            )
+            qs = qs.filter(id__in=low_pids)
+
+        if sort_by == "price_asc":
+            qs = qs.order_by("selling_price", "-id")
+        elif sort_by == "price_desc":
+            qs = qs.order_by("-selling_price", "-id")
+        elif sort_by == "stock_asc":
+            qs = qs.annotate(
+                _inv_stock=Subquery(
+                    ProductInventory.objects.filter(product_id=OuterRef("pk")).values("stock_quantity")[:1]
+                )
+            ).order_by("_inv_stock", "-id")
+        else:
+            qs = qs.order_by("-id")
 
         total = qs.count()
         start = (page - 1) * limit
@@ -507,7 +640,7 @@ class AdminProductListView(APIView):
                             COUNT(*) AS total_count,
                             COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active_count,
                             COALESCE(SUM(CASE WHEN status = 'draft' THEN 1 ELSE 0 END), 0) AS draft_count,
-                            (SELECT COUNT(*) FROM product_inventory WHERE stock_quantity <= 10) AS low_stock_count
+                            (SELECT COUNT(*) FROM product_inventory WHERE stock_quantity <= COALESCE(low_stock_threshold, 5)) AS low_stock_count
                         FROM products;
                     """)
                     s_row = cursor.fetchone()
@@ -538,11 +671,15 @@ class AdminProductListView(APIView):
     def post(self, request):
         try:
             body = request.data or {}
-            name = (body.get("name") or "").strip()
-            if not name:
-                return Response({"success": False, "message": "Product name is required."}, status=status.HTTP_400_BAD_REQUEST)
+            errors, err_msg = _validate_product_payload(body, is_create=True)
+            if errors:
+                return Response(
+                    {"success": False, "message": err_msg or "Validation failed.", "errors": errors},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-            slug_val = (body.get("slug") or slugify(name)).strip()
+            name = (body.get("name") or "").strip()
+            slug_val = _ensure_unique_slug((body.get("slug") or slugify(name)).strip())
             cat_id = parse_category_id(body.get("categoryId"))
             is_var = bool(body.get("isVariableProduct") if "isVariableProduct" in body else body.get("isVariable", False))
 
@@ -551,6 +688,7 @@ class AdminProductListView(APIView):
                     name=name,
                     category_id=cat_id,
                     is_variable=is_var,
+                    is_new=bool(body.get("isNew", True)),
                     slug=slug_val,
                     brand=(body.get("brand") or "").strip() or None,
                     status=body.get("status", "active"),
@@ -620,14 +758,25 @@ class AdminProductDetailView(APIView):
             old_cat_slug = old_category.slug if old_category else None
 
             body = request.data or {}
+            errors, err_msg = _validate_product_payload(body, is_create=False)
+            if errors:
+                return Response(
+                    {"success": False, "message": err_msg or "Validation failed.", "errors": errors},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             with transaction.atomic():
                 for field in ("name", "brand", "status"):
                     if field in body:
                         val = body[field]
                         setattr(product, field, str(val).strip() if val is not None else None)
 
+                if "isNew" in body:
+                    product.is_new = bool(body["isNew"])
+
                 if "slug" in body:
-                    product.slug = str(body["slug"]).strip() if body["slug"] else slugify(product.name)
+                    desired_slug = str(body["slug"]).strip() if body["slug"] else slugify(product.name)
+                    product.slug = _ensure_unique_slug(desired_slug, exclude_product_id=product.id)
 
                 if "pricingMode" in body or "pricing_mode" in body:
                     product.pricing_mode = str(body.get("pricingMode") or body.get("pricing_mode") or "same_price").strip()
@@ -753,6 +902,16 @@ class AdminProductSeedCatalogView(APIView):
         return Response({"success": True, "message": "Catalog seeded."}, status=status.HTTP_200_OK)
 
 
+def _sync_inventory_stock_from_variants(product_id):
+    """Recalculates total variant stock and updates ProductInventory.stock_quantity & status."""
+    variants = list(ProductVariant.objects.filter(product_id=product_id))
+    total_qty = sum(max(0, int(v.stock or 0)) for v in variants)
+    inv, _ = ProductInventory.objects.get_or_create(product_id=product_id)
+    inv.stock_quantity = total_qty
+    inv.stock_status = "in_stock" if total_qty > 0 else "out_of_stock"
+    inv.save(update_fields=["stock_quantity", "stock_status"])
+
+
 class AdminVariantListView(APIView):
     permission_classes = [IsAdminUserStrict]
 
@@ -780,7 +939,9 @@ class AdminVariantListView(APIView):
             if s_name:
                 VariantSize.objects.create(variant=v, size_name=s_name, stock=parse_int(sz.get("stock"), default=0))
 
+        _sync_inventory_stock_from_variants(int(product_id))
         invalidate_product_cache(int(product_id))
+        invalidate_catalog_cache()
         return Response({"success": True, "message": "Variant created.", "data": {"id": v.id}}, status=status.HTTP_201_CREATED)
 
     def put(self, request, product_id):
@@ -790,7 +951,9 @@ class AdminVariantListView(APIView):
 
         variants_in = request.data if isinstance(request.data, list) else (request.data.get("variants") or [])
         sync_product_variants(product, variants_in)
+        _sync_inventory_stock_from_variants(int(product_id))
         invalidate_product_cache(int(product_id))
+        invalidate_catalog_cache()
 
         v_map = fetch_variants_by_product_ids([product_id])
         return Response({"success": True, "message": "Variants replaced successfully.", "data": v_map.get(int(product_id), [])}, status=status.HTTP_200_OK)
@@ -820,7 +983,9 @@ class AdminVariantDetailView(APIView):
                 if img and str(img).strip():
                     VariantImage.objects.create(variant=v, image_url=str(img).strip())
 
+        _sync_inventory_stock_from_variants(int(product_id))
         invalidate_product_cache(int(product_id))
+        invalidate_catalog_cache()
         return Response({"success": True, "message": "Variant updated."}, status=status.HTTP_200_OK)
 
     def delete(self, request, product_id, variant_id):
@@ -831,9 +996,13 @@ class AdminVariantDetailView(APIView):
         if has_orders:
             v.stock = 0
             v.save()
+            _sync_inventory_stock_from_variants(int(product_id))
             invalidate_product_cache(int(product_id))
+            invalidate_catalog_cache()
             return Response({"success": True, "message": "Variant archived (referenced by existing orders)."}, status=status.HTTP_200_OK)
 
         v.delete()
+        _sync_inventory_stock_from_variants(int(product_id))
         invalidate_product_cache(int(product_id))
+        invalidate_catalog_cache()
         return Response({"success": True, "message": "Variant deleted."}, status=status.HTTP_200_OK)
