@@ -6,7 +6,7 @@ from rest_framework.response import Response
 from rest_framework import status
 from middlewares.require_admin import IsAdminUserStrict
 from db.models import (
-    Order, OrderItem, VariantImage, VariantSize, VariantValuePivot
+    Order, OrderItem
 )
 from config.product_cache import (
     invalidate_user_orders_cache,
@@ -15,78 +15,61 @@ from config.product_cache import (
 from routes.orders.order_helpers import (
     normalize_payment_status,
     normalize_order_status,
+    is_valid_order_status,
     build_timeline_entry,
     can_transition,
     format_payment_method,
     restock_order,
 )
+from routes.orders.views import _preload_order_item_lookups, _format_customer_order_item
 
 def to_admin_order_detail(order):
     if not order:
         return None
 
-    items = OrderItem.objects.filter(order=order).select_related("variant__product")
+    items = list(OrderItem.objects.filter(order=order).select_related("variant__product"))
+    lookups = _preload_order_item_lookups(items)
     products = []
     subtotal = 0.0
 
     for it in items:
-        v = it.variant
-        prod = v.product if v else None
-
-        # Images
-        img_url = ""
-        if v:
-            img = VariantImage.objects.filter(variant_id=v.id).order_by("sort_order").first()
-            if img:
-                img_url = img.image_url
-
-        # Size
-        selected_size = it.size_name or "Standard"
-        if selected_size == "Standard" and v:
-            v_szs = list(VariantSize.objects.filter(variant_id=v.id).values_list("size_name", flat=True))
-            if len(v_szs) == 1:
-                selected_size = v_szs[0]
-
-        # Color
-        selected_color = "Default"
-        if v:
-            piv = VariantValuePivot.objects.filter(variant_id=v.id).select_related("variable_value").first()
-            if piv and piv.variable_value:
-                selected_color = piv.variable_value.label
-
-        qty = int(it.quantity or 1)
-        price = float(it.price_at_purchase or 0.0)
-        line_total = price * qty
+        item_data = _format_customer_order_item(it, lookups)
+        line_total = float(item_data["lineTotal"])
         subtotal += line_total
 
         products.append({
-            "productId": prod.id if prod else 0,
-            "variantId": it.variant_id,
-            "title": prod.name if prod else "Product",
-            "image": img_url,
-            "price": price,
-            "quantity": qty,
-            "selectedSize": selected_size,
-            "selectedColor": selected_color,
+            "productId": item_data["productId"],
+            "variantId": item_data["variantId"],
+            "title": item_data["title"],
+            "image": item_data["image"],
+            "price": item_data["price"],
+            "quantity": item_data["quantity"],
+            "selectedSize": item_data["selectedSize"],
+            "selectedColor": item_data["selectedColor"],
             "variantAttributes": {
-                "Size": selected_size,
-                "Colour": selected_color
+                "Size": item_data["selectedSize"],
+                "Colour": item_data["selectedColor"],
             },
             "lineTotal": line_total,
         })
 
     # Customer
+    addr = order.address
+    cust_name = (
+        (order.user.full_name if order.user and order.user.full_name else None)
+        or (addr.full_name if addr and addr.full_name else None)
+        or "Guest"
+    )
     customer = {
-        "name": order.user.full_name if order.user else "Guest",
+        "name": cust_name,
         "email": order.user.email if order.user else "N/A",
-        "phone": order.user.phone if (order.user and order.user.phone) else (order.address.phone if order.address else "N/A"),
+        "phone": (order.user.phone if (order.user and order.user.phone) else (addr.phone if addr else "N/A")) or "N/A",
     }
 
     # Shipping Address
-    addr = order.address
     shipping_address = {
-        "fullName": addr.full_name if addr else (order.user.full_name if order.user else "Customer"),
-        "phone": addr.phone if addr else (order.user.phone if order.user else "N/A"),
+        "fullName": (addr.full_name if addr and addr.full_name else cust_name),
+        "phone": (addr.phone if addr and addr.phone else customer["phone"]),
         "address_line1": addr.address_line1 if (addr and addr.address_line1) else (addr.house_no if addr else ""),
         "address_line2": addr.road_area if (addr and addr.road_area) else "",
         "city": addr.city if addr else "",
@@ -106,23 +89,32 @@ def to_admin_order_detail(order):
 
     # Refunds & Financials
     refunds = list(order.refunds or [])
-    total_refunded = sum(float(r.get("amount", 0)) for r in refunds if isinstance(r, dict))
+    total_refunded = round(sum(float(r.get("amount", 0) or 0) for r in refunds if isinstance(r, dict)), 2)
     total_amount = float(order.total_amount or 0.0)
-    refundable_remaining = max(0.0, total_amount - total_refunded)
+    refundable_remaining = max(0.0, round(total_amount - total_refunded, 2))
+    taxable_value = round(subtotal / 1.05, 2)
+    gst_amount = round(subtotal - taxable_value, 2)
 
-    # Timeline
+    # Timeline (Admin receives full audit info including isInternal markers)
     raw_timeline = list(order.timeline or [])
     timeline = []
     if raw_timeline:
         for idx, ev in enumerate(raw_timeline):
             if isinstance(ev, dict):
+                ev_status = ev.get("status") or normalize_order_status(order.order_status)
+                is_internal = bool(
+                    ev.get("isInternal")
+                    or ev.get("isPrivate")
+                    or str(ev_status).strip().lower() in ("restocked", "internal note", "audit")
+                )
                 timeline.append({
                     "id": str(ev.get("id") or f"evt-{idx+1}"),
                     "type": ev.get("type", "status_change"),
-                    "status": ev.get("status") or normalize_order_status(order.order_status),
+                    "status": ev_status,
                     "message": ev.get("message") or ev.get("text") or "Order update",
                     "createdAt": ev.get("time") or ev.get("timestamp") or ev.get("createdAt") or (order.created_at.isoformat() if hasattr(order.created_at, "isoformat") else str(order.created_at)),
                     "actor": ev.get("actor", "System"),
+                    "isInternal": is_internal,
                 })
     else:
         timeline = [{
@@ -132,6 +124,7 @@ def to_admin_order_detail(order):
             "message": "Order placed by customer",
             "createdAt": order.created_at.isoformat() if hasattr(order.created_at, "isoformat") else str(order.created_at),
             "actor": "Customer",
+            "isInternal": False,
         }]
 
     # Notes (exclude internal system snapshots like order_items_snapshot and empty notes)
@@ -162,7 +155,12 @@ def to_admin_order_detail(order):
 
     # Shipment
     shipment = order.shipment if (order.shipment and isinstance(order.shipment, dict)) else {}
-    shipping_fee = round(max(0.0, total_amount - subtotal), 2)
+    if "shippingFee" in shipment or "codFee" in shipment:
+        shipping_fee = round(max(0.0, float(shipment.get("shippingFee") or 0.0)), 2)
+        cod_fee = round(max(0.0, float(shipment.get("codFee") or 0.0)), 2)
+    else:
+        shipping_fee = round(max(0.0, total_amount - subtotal), 2)
+        cod_fee = 0.0
 
     return {
         "id": str(order.id),
@@ -178,7 +176,10 @@ def to_admin_order_detail(order):
         "subtotal": subtotal,
         "discount": 0.0,
         "shippingFee": shipping_fee,
-        "taxAmount": 0.0,
+        "codFee": cod_fee,
+        "taxableValue": taxable_value,
+        "gstAmount": gst_amount,
+        "taxAmount": gst_amount,
         "totalAmount": total_amount,
         "orderStatus": normalize_order_status(order.order_status),
         "notes": notes,
@@ -197,6 +198,8 @@ class AdminOrderListView(APIView):
         status_filter = (request.query_params.get("status") or "").strip()
         payment_filter = (request.query_params.get("payment") or "").strip()
         search = (request.query_params.get("search") or "").strip()
+        date_from = (request.query_params.get("dateFrom") or "").strip()
+        date_to = (request.query_params.get("dateTo") or "").strip()
 
         try:
             page = max(1, int(request.query_params.get("page", 1)))
@@ -204,24 +207,60 @@ class AdminOrderListView(APIView):
             page = 1
         try:
             lim_raw = str(request.query_params.get("limit") or "20").strip().lower()
-            limit = 200 if lim_raw in ("all", "0") else max(1, min(200, int(lim_raw)))
+            limit = 500 if lim_raw in ("all", "0") else max(1, min(500, int(lim_raw)))
         except (TypeError, ValueError):
             limit = 20
 
-        orders_qs = Order.objects.all().select_related("user", "address").order_by("-created_at")
-        if status_filter:
-            orders_qs = orders_qs.filter(order_status__iexact=status_filter)
+        base_qs = Order.objects.all().select_related("user", "address").order_by("-created_at")
         if payment_filter:
-            orders_qs = orders_qs.filter(payment_status__iexact=payment_filter)
+            base_qs = base_qs.filter(payment_status__iexact=payment_filter)
+        if date_from:
+            try:
+                dt_from = datetime.strptime(date_from, "%Y-%m-%d").date()
+                base_qs = base_qs.filter(created_at__date__gte=dt_from)
+            except ValueError:
+                pass
+        if date_to:
+            try:
+                dt_to = datetime.strptime(date_to, "%Y-%m-%d").date()
+                base_qs = base_qs.filter(created_at__date__lte=dt_to)
+            except ValueError:
+                pass
         if search:
             clean_search = search.lstrip("#").strip()
-            orders_qs = orders_qs.filter(
+            matched_product_order_ids = OrderItem.objects.filter(
+                variant__product__name__icontains=search
+            ).values_list("order_id", flat=True)
+            base_qs = base_qs.filter(
                 Q(id__icontains=clean_search)
                 | Q(user__full_name__icontains=search)
                 | Q(user__email__icontains=search)
                 | Q(user__phone__icontains=search)
                 | Q(address__phone__icontains=search)
+                | Q(address__full_name__icontains=search)
+                | Q(shipment__trackingNumber__icontains=clean_search)
+                | Q(id__in=matched_product_order_ids)
             )
+
+        # Compute per-status chip counts across base_qs (before status chip filter)
+        status_counts_raw = base_qs.values("order_status").annotate(cnt=Count("id"))
+        status_counts = {"all": 0}
+        for row in status_counts_raw:
+            norm_st = normalize_order_status(row.get("order_status"))
+            cnt = int(row.get("cnt") or 0)
+            status_counts["all"] += cnt
+            status_counts[norm_st] = status_counts.get(norm_st, 0) + cnt
+
+        orders_qs = base_qs
+        if status_filter:
+            wanted_tokens = [s.strip() for s in status_filter.split(",") if s.strip()]
+            if len(wanted_tokens) == 1:
+                orders_qs = orders_qs.filter(order_status__iexact=wanted_tokens[0])
+            elif wanted_tokens:
+                q_st = Q()
+                for tok in wanted_tokens:
+                    q_st |= Q(order_status__iexact=tok)
+                orders_qs = orders_qs.filter(q_st)
 
         total = orders_qs.count()
         start = (page - 1) * limit
@@ -241,27 +280,39 @@ class AdminOrderListView(APIView):
                     int(row["line_items_count"] or 0),
                 )
 
-        # Single DB aggregation for summary KPIs across filtered orders
-        agg = orders_qs.aggregate(
-            total_rev=Sum("total_amount"),
-            paid_count=Count("id", filter=Q(payment_status__iexact="paid")),
-            pending_count=Count(
-                "id",
-                filter=Q(order_status__iexact="pending")
-                | Q(order_status__iexact="placed")
-                | Q(order_status__iexact="confirmed"),
-            ),
+        # Accurate KPI aggregation (excluding Cancelled & Refunded from Net Revenue & Paid counts)
+        active_qs = orders_qs.exclude(order_status__iregex=r"^(cancelled|refunded)$")
+        agg = active_qs.aggregate(
+            active_rev=Sum("total_amount"),
+            paid_count=Count("id", filter=Q(payment_status__iexact="paid") | Q(payment_status__iexact="partially refunded")),
         )
+        pending_count = orders_qs.filter(
+            Q(order_status__iexact="pending")
+            | Q(order_status__iexact="placed")
+            | Q(order_status__iexact="confirmed")
+        ).count()
+        net_revenue = float(agg["active_rev"] or 0.0)
+        for ref_list in active_qs.filter(payment_status__iexact="partially refunded").values_list("refunds", flat=True):
+            if isinstance(ref_list, list):
+                for r in ref_list:
+                    if isinstance(r, dict):
+                        net_revenue = max(0.0, net_revenue - float(r.get("amount", 0) or 0))
+        net_revenue = round(net_revenue, 2)
 
         data = []
         for o in page_orders:
             products_count, line_items_count = counts_map.get(o.id, (0, 0))
             ship_dict = o.shipment if isinstance(o.shipment, dict) else {}
+            cust_name = (
+                (o.user.full_name if o.user and o.user.full_name else None)
+                or (o.address.full_name if o.address and o.address.full_name else None)
+                or "Guest"
+            )
             data.append({
                 "id": str(o.id),
                 "orderNumber": f"#{str(o.id).upper()}",
                 "userId": str(o.user_id) if o.user_id else "",
-                "customerName": o.user.full_name if o.user else "Guest",
+                "customerName": cust_name,
                 "customerEmail": o.user.email if o.user else "N/A",
                 "customerPhone": (o.user.phone if o.user and o.user.phone else (o.address.phone if o.address else "")),
                 "productsCount": products_count,
@@ -287,8 +338,9 @@ class AdminOrderListView(APIView):
             "summary": {
                 "total": total,
                 "paid": int(agg["paid_count"] or 0),
-                "pending": int(agg["pending_count"] or 0),
-                "revenue": float(agg["total_rev"] or 0.0),
+                "pending": int(pending_count or 0),
+                "revenue": net_revenue,
+                "statusCounts": status_counts,
             },
         }, status=status.HTTP_200_OK)
 
@@ -311,19 +363,65 @@ class AdminOrderStatusView(APIView):
         if not order:
             return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        new_status = (request.data or {}).get("orderStatus") or (request.data or {}).get("status")
-        note = str((request.data or {}).get("note") or (request.data or {}).get("reason") or "").strip()
-        if not new_status or not can_transition(order.order_status, new_status):
+        payload = request.data or {}
+        new_status = str(payload.get("orderStatus") or payload.get("status") or "").strip()
+        note = str(payload.get("note") or payload.get("reason") or "").strip()
+        share_with_customer = bool(payload.get("shareNoteWithCustomer", False))
+
+        if not new_status:
+            return Response({"success": False, "message": "orderStatus is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if not is_valid_order_status(new_status):
+            return Response({"success": False, "message": f"Invalid order status: {new_status}"}, status=status.HTTP_400_BAD_REQUEST)
+
+        norm_from = normalize_order_status(order.order_status)
+        norm_to = normalize_order_status(new_status)
+
+        if norm_from == norm_to:
+            # Idempotent update: do not spam duplicate timeline events when unchanged without a note
+            if note and not share_with_customer:
+                notes = list(order.notes or [])
+                notes.append({
+                    "id": f"note_{len(notes) + 1}",
+                    "content": f"[{norm_to}] {note}",
+                    "isPrivate": True,
+                    "createdAt": datetime.now(timezone.utc).isoformat(),
+                    "author": "Admin",
+                })
+                order.notes = notes
+                order.save(update_fields=["notes"])
+            return Response({
+                "success": True,
+                "message": f"Order is already {norm_to}.",
+                "data": to_admin_order_detail(order)
+            }, status=status.HTTP_200_OK)
+
+        if not can_transition(norm_from, norm_to):
             return Response(
-                {"success": False, "message": f"Cannot transition from {order.order_status} to {new_status}"},
+                {"success": False, "message": f"Cannot transition from {norm_from} to {norm_to}."},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        order.order_status = normalize_order_status(new_status)
+        order.order_status = norm_to
         timeline = list(order.timeline or [])
-        msg = f"Status changed to {order.order_status}: {note}" if note else f"Order status changed to {order.order_status}"
-        timeline.append(build_timeline_entry(order.order_status, msg, actor="admin"))
+        cust_msg = (
+            f"Status changed to {norm_to}: {note}"
+            if (note and share_with_customer)
+            else f"Order status changed to {norm_to}"
+        )
+        timeline.append(build_timeline_entry(norm_to, cust_msg, actor="admin"))
         order.timeline = timeline
+
+        if note and not share_with_customer:
+            notes = list(order.notes or [])
+            notes.append({
+                "id": f"note_{len(notes) + 1}",
+                "content": f"[{norm_to}] {note}",
+                "isPrivate": True,
+                "createdAt": datetime.now(timezone.utc).isoformat(),
+                "author": "Admin",
+            })
+            order.notes = notes
+
         order.save()
 
         if order.order_status == "Cancelled":
@@ -412,6 +510,12 @@ class AdminOrderShipmentView(APIView):
                 {"success": False, "message": "Tracking / AWB number is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if tracking_url:
+            if not (tracking_url.startswith("http://") or tracking_url.startswith("https://")):
+                return Response(
+                    {"success": False, "message": "Tracking URL must start with http:// or https://."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         merged_shipment = dict(order.shipment or {}) if isinstance(order.shipment, dict) else {}
         is_update = bool(merged_shipment.get("trackingNumber"))
@@ -457,6 +561,22 @@ class AdminOrderCodView(APIView):
         if not order:
             return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        if normalize_order_status(order.order_status) in ("Cancelled", "Refunded"):
+            return Response(
+                {"success": False, "message": f"Cannot collect COD payment on a {order.order_status} order."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if format_payment_method(order.payment_method).upper() != "COD":
+            return Response(
+                {"success": False, "message": "Only Cash on Delivery orders can be marked as COD Paid."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if normalize_payment_status(order.payment_status) == "Paid":
+            return Response(
+                {"success": False, "message": "Order payment is already marked Paid."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         order.payment_status = "Paid"
         timeline = list(order.timeline or [])
         timeline.append(build_timeline_entry("COD Paid", "Cash on Delivery payment collected", actor="admin"))
@@ -478,6 +598,13 @@ class AdminOrderRefundView(APIView):
         if not order:
             return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        norm_pay = normalize_payment_status(order.payment_status)
+        if norm_pay not in ("Paid", "Partially Refunded"):
+            return Response(
+                {"success": False, "message": f"Cannot record refund when payment status is {norm_pay}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         refund_data = request.data or {}
         try:
             amt = round(float(refund_data.get("amount") or 0.0), 2)
@@ -498,10 +625,14 @@ class AdminOrderRefundView(APIView):
             )
 
         reason = str(refund_data.get("reason") or "Admin requested refund").strip()
+        share_reason = bool(refund_data.get("shareReasonWithCustomer", False))
+        restock_items = bool(refund_data.get("restockItems", False))
+
         refunds.append({
             "id": f"ref_{len(refunds) + 1}",
             "amount": amt,
             "reason": reason,
+            "isReasonInternal": not share_reason,
             "status": "Success",
             "createdAt": datetime.now(timezone.utc).isoformat(),
         })
@@ -513,10 +644,25 @@ class AdminOrderRefundView(APIView):
         if is_full_refund:
             order.order_status = "Refunded"
 
+        if not share_reason:
+            notes = list(order.notes or [])
+            notes.append({
+                "id": f"note_{len(notes) + 1}",
+                "content": f"[Refund ₹{amt:.0f}] {reason}",
+                "isPrivate": True,
+                "createdAt": datetime.now(timezone.utc).isoformat(),
+                "author": "Admin",
+            })
+            order.notes = notes
+
         timeline = list(order.timeline or [])
-        timeline.append(build_timeline_entry("Refunded", f"Refund processed: ₹{amt:.0f} ({reason})", actor="admin"))
+        tl_msg = f"Refund processed: ₹{amt:.0f} ({reason})" if share_reason else f"Refund processed: ₹{amt:.0f}"
+        timeline.append(build_timeline_entry("Refunded", tl_msg, actor="admin"))
         order.timeline = timeline
         order.save()
+
+        if restock_items:
+            restock_order(order, actor="admin")
 
         invalidate_user_orders_cache(order.user_id)
         invalidate_dashboard_cache()

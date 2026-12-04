@@ -353,6 +353,8 @@ def save_product_metadata(product, body):
     # 4. ProductShipping
     ship_in = body.get("shipping") or {}
     if ship_in:
+        from utils.delivery_engine import ensure_delivery_schema
+        ensure_delivery_schema()
         s, _ = ProductShipping.objects.get_or_create(product=product)
         if "weight" in ship_in:
             s.weight = parse_decimal(ship_in["weight"])
@@ -368,6 +370,16 @@ def save_product_metadata(product, body):
             s.package_type = str(ship_in.get("packageType") or ship_in.get("package_type") or "box").strip()
         if "fragile" in ship_in:
             s.fragile = bool(ship_in["fragile"])
+        if "dispatchDays" in ship_in or "dispatch_days" in ship_in:
+            try:
+                s.dispatch_days = max(0, int(ship_in.get("dispatchDays") if "dispatchDays" in ship_in else ship_in.get("dispatch_days") or 0))
+            except (TypeError, ValueError):
+                s.dispatch_days = 0
+        if "codEligible" in ship_in or "cod_eligible" in ship_in:
+            raw_cod = ship_in.get("codEligible") if "codEligible" in ship_in else ship_in.get("cod_eligible")
+            s.cod_eligible = bool(raw_cod)
+        if "deliveryNote" in ship_in or "delivery_note" in ship_in:
+            s.delivery_note = str(ship_in.get("deliveryNote") if "deliveryNote" in ship_in else ship_in.get("delivery_note") or "").strip() or None
         s.save()
 
     # 7. ProductFilter

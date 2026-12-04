@@ -351,6 +351,13 @@ def invalidate_dashboard_cache():
     except Exception:
         pass
 
+def invalidate_delivery_cache():
+    try:
+        for prefix in ("production", "local"):
+            redis_client.delete(f"{prefix}:delivery:config")
+    except Exception:
+        pass
+
 def invalidate_catalog_cache():
     global _catalog_version_cache
     _catalog_version_cache["expires_at"] = 0.0

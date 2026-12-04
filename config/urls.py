@@ -72,6 +72,7 @@ urlpatterns = [
     re_path(r"^api/addresses/?", include("routes.addresses.urls")),
     re_path(r"^api/orders/?", include("routes.orders.urls")),
     re_path(r"^api/payment/?", include("routes.payment.urls")),
+    re_path(r"^api/delivery/?", include("routes.delivery.urls")),
     re_path(r"^api/admin/?", include("routes.admin.urls")),
 ]
 

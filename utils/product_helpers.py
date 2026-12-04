@@ -617,6 +617,8 @@ def fetch_product_metadata_map(product_ids):
     descriptions = {d.product_id: d for d in ProductDescription.objects.filter(product_id__in=product_ids)}
     inventories = {i.product_id: i for i in ProductInventory.objects.filter(product_id__in=product_ids)}
     policies = {p.product_id: p for p in ProductPolicy.objects.filter(product_id__in=product_ids)}
+    from utils.delivery_engine import ensure_delivery_schema
+    ensure_delivery_schema()
     shipping = {s.product_id: s for s in ProductShipping.objects.filter(product_id__in=product_ids)}
     filters = {f.product_id: f for f in ProductFilter.objects.filter(product_id__in=product_ids)}
 
@@ -672,6 +674,12 @@ def fetch_product_metadata_map(product_ids):
                 "package_type": s.package_type,
                 "packageType": s.package_type,
                 "fragile": s.fragile,
+                "dispatch_days": int(getattr(s, "dispatch_days", 0) or 0),
+                "dispatchDays": int(getattr(s, "dispatch_days", 0) or 0),
+                "cod_eligible": bool(getattr(s, "cod_eligible", True) is not False),
+                "codEligible": bool(getattr(s, "cod_eligible", True) is not False),
+                "delivery_note": getattr(s, "delivery_note", None),
+                "deliveryNote": getattr(s, "delivery_note", None),
                 "isFreeDelivery": is_free_ship,
             }
         f = filters.get(pid)

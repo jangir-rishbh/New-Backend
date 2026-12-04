@@ -149,6 +149,9 @@ class ProductShipping(models.Model):
     shipping_class = models.TextField(default='standard')
     package_type = models.TextField(default='box')
     fragile = models.BooleanField(default=False)
+    dispatch_days = models.IntegerField(default=0)
+    cod_eligible = models.BooleanField(default=True)
+    delivery_note = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

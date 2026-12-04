@@ -56,6 +56,12 @@ from routes.orders.models import (
     OrderItem,
 )
 
+# 7. Delivery & Shipping Zones
+from routes.delivery.models import (
+    ShippingSetting,
+    DeliveryZone,
+)
+
 __all__ = [
     # Categories & Brands
     "Category",
@@ -93,4 +99,7 @@ __all__ = [
     # Orders
     "Order",
     "OrderItem",
+    # Delivery & Shipping
+    "ShippingSetting",
+    "DeliveryZone",
 ]

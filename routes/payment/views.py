@@ -7,6 +7,8 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from middlewares.authenticate import IsAuthenticatedCustom
+from db.models import Address
+from utils.delivery_engine import evaluate_delivery
 
 def get_razorpay_client():
     key_id = os.getenv("RAZORPAY_KEY_ID")
@@ -20,9 +22,40 @@ class RazorpayCreateOrderView(APIView):
 
     def post(self, request):
         try:
-            amount = float((request.data or {}).get("amount", 0))
+            body = request.data or {}
+            amount = float(body.get("amount", 0))
             if not amount or amount <= 0:
                 return Response({"success": False, "message": "Valid amount is required"}, status=status.HTTP_400_BAD_REQUEST)
+
+            # Enforce location serviceability BEFORE opening Razorpay payment sheet
+            address_id = body.get("addressId")
+            pincode = str(body.get("pincode") or "").strip()
+            city = str(body.get("city") or "").strip()
+            state = str(body.get("state") or "").strip()
+            if address_id and (not pincode and not city):
+                addr = Address.objects.filter(id=address_id, user_id=request.user.id).first()
+                if addr:
+                    pincode = addr.pincode or ""
+                    city = addr.city or ""
+                    state = addr.state or ""
+            if address_id or pincode or city or state:
+                deliv_check = evaluate_delivery(
+                    pincode=pincode,
+                    city=city,
+                    state=state,
+                    product_ids=body.get("productIds") or [],
+                    subtotal=float(body.get("subtotal") or amount),
+                    total_qty=int(body.get("totalQty") or 1),
+                )
+                if not deliv_check.get("serviceable"):
+                    return Response(
+                        {
+                            "success": False,
+                            "code": "LOCATION_NOT_SERVICEABLE",
+                            "message": deliv_check.get("message") or "Delivery is not available for the selected address.",
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
             client = get_razorpay_client()
             order = client.order.create({

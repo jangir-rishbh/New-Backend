@@ -20,6 +20,7 @@ from db.models import (
     Profile,
 )
 from utils.product_helpers import fetch_delivery_flags_by_product_ids, resolve_category_info
+from utils.delivery_engine import evaluate_delivery
 from routes.orders.order_helpers import (
     normalize_payment_status,
     normalize_order_status,
@@ -38,25 +39,23 @@ from config.product_cache import (
 )
 
 class OrderCreateView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticatedCustom]
 
     def post(self, request):
         body = request.data or {}
         user_id = body.get("userId")
-        
-        if request.user:
-            effective_uid = request.user.id if not getattr(request.user, "is_admin_flag", False) else (user_id or request.user.id)
-        elif user_id:
+        is_admin = getattr(request.user, "is_admin_flag", False)
+
+        if is_admin and user_id:
             try:
                 user_match = Profile.objects.filter(id=int(user_id)).first()
-                if user_match:
-                    effective_uid = user_match.id
-                else:
+                if not user_match:
                     return Response({
                         "success": False,
                         "code": "USER_NOT_FOUND",
                         "message": "User not found."
                     }, status=status.HTTP_404_NOT_FOUND)
+                effective_uid = user_match.id
             except (ValueError, TypeError):
                 return Response({
                     "success": False,
@@ -64,11 +63,12 @@ class OrderCreateView(APIView):
                     "message": "Invalid userId."
                 }, status=status.HTTP_400_BAD_REQUEST)
         else:
-            return Response({
-                "success": False,
-                "code": "TOKEN_MISSING",
-                "message": "Authentication required: Please provide a valid Bearer token."
-            }, status=status.HTTP_401_UNAUTHORIZED)
+            if user_id and str(user_id) != str(request.user.id):
+                return Response({
+                    "success": False,
+                    "message": "Forbidden: Cannot create order for another user."
+                }, status=status.HTTP_403_FORBIDDEN)
+            effective_uid = request.user.id
 
         address_id = body.get("addressId")
         address_obj = body.get("address")
@@ -273,15 +273,44 @@ class OrderCreateView(APIView):
                     affected_product_ids.add(prod_id)
                 resolved_items.append((variant_row, vs_row, prod_id, sz_name, qty, unit_price))
 
-            # Authoritative delivery fee check
-            delivery_flags = fetch_delivery_flags_by_product_ids(list(affected_product_ids)) if affected_product_ids else {}
-            any_free_delivery = any(
-                bool(delivery_flags.get(pid, {}).get("isFreeDelivery"))
-                or str(delivery_flags.get(pid, {}).get("shippingClass") or "").strip().lower() == "free shipping"
-                for pid in affected_product_ids
+            # Authoritative location serviceability, COD eligibility, delivery fee & ETA check
+            addr_row = Address.objects.filter(id=address_id).first()
+            pin_val = addr_row.pincode if addr_row else (address_obj.get("pincode", "") if isinstance(address_obj, dict) else "")
+            city_val = addr_row.city if addr_row else (address_obj.get("city", "") if isinstance(address_obj, dict) else "")
+            state_val = addr_row.state if addr_row else (address_obj.get("state", "") if isinstance(address_obj, dict) else "")
+
+            delivery_eval = evaluate_delivery(
+                pincode=pin_val,
+                city=city_val,
+                state=state_val,
+                product_ids=list(affected_product_ids),
+                subtotal=computed_subtotal,
+                total_qty=total_qty,
             )
-            server_shipping = 0.0 if (any_free_delivery or total_qty > 1 or total_qty == 0) else 50.0
-            authoritative_total = round(computed_subtotal + server_shipping, 2)
+
+            if not delivery_eval.get("serviceable"):
+                return Response(
+                    {
+                        "success": False,
+                        "code": "LOCATION_NOT_SERVICEABLE",
+                        "message": delivery_eval.get("message") or "Delivery is not available at this address.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if str(payment_method).strip().lower() == "cod" and not delivery_eval.get("codAvailable", True):
+                return Response(
+                    {
+                        "success": False,
+                        "code": "COD_NOT_AVAILABLE",
+                        "message": delivery_eval.get("codUnavailableReason") or "Cash on Delivery is not available for this order.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            server_shipping = float(delivery_eval.get("shippingFee") or 0.0)
+            cod_fee = float(delivery_eval.get("codFee") or 0.0) if str(payment_method).strip().lower() == "cod" else 0.0
+            authoritative_total = round(computed_subtotal + server_shipping + cod_fee, 2)
 
             if abs(client_total - authoritative_total) > 2.0:
                 return Response(
@@ -297,6 +326,18 @@ class OrderCreateView(APIView):
             timeline = [
                 build_timeline_entry("Placed", f"Order placed via {payment_method}", actor="customer")
             ]
+            initial_shipment = {
+                "zoneId": delivery_eval.get("zoneId"),
+                "zoneName": delivery_eval.get("zoneName"),
+                "minDeliveryDays": delivery_eval.get("minDays"),
+                "maxDeliveryDays": delivery_eval.get("maxDays"),
+                "estimatedDelivery": delivery_eval.get("estimatedDelivery"),
+                "estimatedDeliveryStart": delivery_eval.get("estimatedDeliveryStart"),
+                "estimatedDeliveryRange": delivery_eval.get("estimatedDeliveryRange"),
+                "serviceablePincode": pin_val or "",
+                "shippingFee": server_shipping,
+                "codFee": cod_fee,
+            }
 
             order = Order.objects.create(
                 id=order_id,
@@ -310,7 +351,7 @@ class OrderCreateView(APIView):
                 razorpay_payment_id=body.get("razorpayPaymentId"),
                 timeline=timeline,
                 notes=[],
-                shipment={},
+                shipment=initial_shipment,
                 refunds=[]
             )
 
@@ -403,27 +444,93 @@ def models_f_deduct(field_name, amount):
     from django.db.models import F
     return F(field_name) - amount
 
+def _extract_order_fees(raw_shipment, total_val, subtotal_val):
+    if isinstance(raw_shipment, dict) and ("shippingFee" in raw_shipment or "codFee" in raw_shipment):
+        ship_fee = round(max(0.0, float(raw_shipment.get("shippingFee") or 0.0)), 2)
+        cod_fee = round(max(0.0, float(raw_shipment.get("codFee") or 0.0)), 2)
+        return ship_fee, cod_fee
+    return round(max(0.0, float(total_val or 0.0) - float(subtotal_val or 0.0)), 2), 0.0
+
+
+def sanitize_customer_shipment(raw_shipment):
+    """Exposes only courier/tracking/ETA fields to customers, stripping dispatchNote & internal flags."""
+    if not isinstance(raw_shipment, dict):
+        return {}
+    safe = {}
+    for key in (
+        "carrier",
+        "trackingNumber",
+        "trackingUrl",
+        "estimatedDelivery",
+        "estimatedDeliveryStart",
+        "estimatedDeliveryRange",
+        "zoneName",
+        "serviceablePincode",
+        "minDeliveryDays",
+        "maxDeliveryDays",
+        "shippingFee",
+        "codFee",
+        "updatedAt",
+    ):
+        val = raw_shipment.get(key)
+        if val is not None and val != "":
+            safe[key] = val
+    return safe
+
+
+def sanitize_customer_timeline(raw_timeline):
+    """Filters out internal-only timeline events (e.g. Restocked) and strips internal actor metadata."""
+    if not isinstance(raw_timeline, list):
+        return []
+    safe = []
+    for idx, ev in enumerate(raw_timeline):
+        if not isinstance(ev, dict):
+            continue
+        status_norm = str(ev.get("status") or "").strip().lower()
+        if ev.get("isInternal") or ev.get("isPrivate") or status_norm in ("restocked", "internal note", "audit"):
+            continue
+        safe.append({
+            "id": str(ev.get("id") or f"evt-{idx + 1}"),
+            "status": ev.get("status") or "",
+            "message": ev.get("customerMessage") or ev.get("message") or "Order update",
+            "timestamp": ev.get("timestamp") or ev.get("createdAt") or ev.get("time") or "",
+        })
+    return safe
+
+
+def sanitize_customer_refunds(raw_refunds):
+    """Formats refunds cleanly for customer display without internal admin-only remarks."""
+    if not isinstance(raw_refunds, list):
+        return []
+    safe = []
+    for r in raw_refunds:
+        if not isinstance(r, dict):
+            continue
+        safe.append({
+            "id": r.get("id") or "",
+            "amount": float(r.get("amount", 0) or 0),
+            "reason": r.get("customerReason") or ("Refund processed" if r.get("isReasonInternal") else (r.get("reason") or "Refund processed")),
+            "status": r.get("status") or "Success",
+            "createdAt": r.get("createdAt") or "",
+        })
+    return safe
+
+
 class MyOrdersListView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticatedCustom]
 
     def get(self, request):
-        from db.models import VariantImage, VariantSize, VariantValuePivot
         query_uid = request.query_params.get("userId")
-        if request.user:
-            user_id = request.user.id
-            if query_uid and str(query_uid) != str(request.user.id) and not getattr(request.user, "is_admin_flag", False):
+        is_admin = getattr(request.user, "is_admin_flag", False)
+        if query_uid and str(query_uid) != str(request.user.id):
+            if not is_admin:
                 return Response({"success": False, "message": "Forbidden: Cannot access another user's orders."}, status=status.HTTP_403_FORBIDDEN)
-        elif query_uid:
             try:
                 user_id = int(query_uid)
             except (ValueError, TypeError):
                 return Response({"success": False, "message": "Invalid userId."}, status=status.HTTP_400_BAD_REQUEST)
         else:
-            return Response({
-                "success": False,
-                "code": "TOKEN_MISSING",
-                "message": "Authentication required: Please provide a valid Bearer token or userId."
-            }, status=status.HTTP_401_UNAUTHORIZED)
+            user_id = request.user.id
         # 1. Check Redis Cache for instantaneous response (environment-prefixed)
         cache_key = f"{ENV_PREFIX}:user:orders:{user_id}"
         cached = get_cache(cache_key)
@@ -458,23 +565,25 @@ class MyOrdersListView(APIView):
             addr_data = format_address(o.address)
             subtotal_val = sum(x["subtotal"] for x in formatted_items)
             total_val = float(o.total_amount)
-            refunds_list = list(o.refunds or [])
+            shipping_fee_val, cod_fee_val = _extract_order_fees(o.shipment, total_val, subtotal_val)
+            refunds_list = sanitize_customer_refunds(o.refunds)
             data.append({
                 "id": o.id,
                 "orderNumber": f"#{o.id}",
                 "userId": o.user_id,
                 "subtotal": subtotal_val,
-                "shippingFee": round(max(0.0, total_val - subtotal_val), 2),
+                "shippingFee": shipping_fee_val,
+                "codFee": cod_fee_val,
                 "totalAmount": total_val,
                 "paymentMethod": o.payment_method,
                 "paymentStatus": o.payment_status,
                 "orderStatus": o.order_status,
                 "razorpayOrderId": o.razorpay_order_id,
                 "razorpayPaymentId": o.razorpay_payment_id,
-                "timeline": o.timeline,
-                "shipment": o.shipment,
+                "timeline": sanitize_customer_timeline(o.timeline),
+                "shipment": sanitize_customer_shipment(o.shipment),
                 "refunds": refunds_list,
-                "totalRefunded": round(sum(float(r.get("amount", 0) or 0) for r in refunds_list if isinstance(r, dict)), 2),
+                "totalRefunded": round(sum(float(r.get("amount", 0) or 0) for r in refunds_list), 2),
                 "address": addr_data,
                 "shippingAddress": addr_data,
                 "createdAt": o.created_at.isoformat() if hasattr(o.created_at, "isoformat") else str(o.created_at),
@@ -582,7 +691,8 @@ def serialize_customer_order(order):
     addr_data = format_address(order.address)
     subtotal_val = sum(x["subtotal"] for x in formatted_items)
     total_val = float(order.total_amount or 0.0)
-    refunds_list = list(order.refunds or [])
+    shipping_fee_val, cod_fee_val = _extract_order_fees(order.shipment, total_val, subtotal_val)
+    refunds_list = sanitize_customer_refunds(order.refunds)
     return {
         "id": str(order.id),
         "order_id": str(order.id),
@@ -590,7 +700,8 @@ def serialize_customer_order(order):
         "userId": order.user_id,
         "addressId": order.address_id,
         "subtotal": subtotal_val,
-        "shippingFee": round(max(0.0, total_val - subtotal_val), 2),
+        "shippingFee": shipping_fee_val,
+        "codFee": cod_fee_val,
         "totalAmount": total_val,
         "total_amount": total_val,
         "paymentMethod": order.payment_method,
@@ -601,10 +712,10 @@ def serialize_customer_order(order):
         "order_status": order.order_status,
         "razorpayOrderId": order.razorpay_order_id,
         "razorpayPaymentId": order.razorpay_payment_id,
-        "timeline": order.timeline or [],
-        "shipment": order.shipment or {},
+        "timeline": sanitize_customer_timeline(order.timeline),
+        "shipment": sanitize_customer_shipment(order.shipment),
         "refunds": refunds_list,
-        "totalRefunded": round(sum(float(r.get("amount", 0) or 0) for r in refunds_list if isinstance(r, dict)), 2),
+        "totalRefunded": round(sum(float(r.get("amount", 0) or 0) for r in refunds_list), 2),
         "address": addr_data,
         "shippingAddress": addr_data,
         "createdAt": order.created_at.isoformat() if hasattr(order.created_at, "isoformat") else str(order.created_at),
@@ -615,42 +726,29 @@ def serialize_customer_order(order):
 
 
 class OrderDetailView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticatedCustom]
 
     def get(self, request, order_id):
         order = Order.objects.filter(id=order_id).select_related("address").first()
         if not order:
             return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        req_uid = str(request.user.id) if request.user else str(request.query_params.get("userId", ""))
-        is_admin = getattr(request.user, "is_admin_flag", False) if request.user else False
-
-        if not request.user and not req_uid:
-            return Response({
-                "success": False,
-                "code": "TOKEN_MISSING",
-                "message": "Authentication required: Please provide a valid Bearer token."
-            }, status=status.HTTP_401_UNAUTHORIZED)
-
-        if not is_admin and str(order.user_id) != req_uid:
+        is_admin = getattr(request.user, "is_admin_flag", False)
+        if not is_admin and str(order.user_id) != str(request.user.id):
             return Response({"success": False, "message": "Forbidden: Cannot access another user's order."}, status=status.HTTP_403_FORBIDDEN)
 
         return Response({"success": True, "data": serialize_customer_order(order)}, status=status.HTTP_200_OK)
 
 class OrderCancelView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticatedCustom]
 
     def post(self, request, order_id):
         order = Order.objects.filter(id=order_id).select_related("address").first()
         if not order:
             return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        req_uid = str(request.user.id) if request.user else str((request.data or {}).get("userId", ""))
-        is_admin = getattr(request.user, "is_admin_flag", False) if request.user else False
-
-        if not request.user and not req_uid:
-            return Response({"success": False, "code": "TOKEN_MISSING", "message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
-        if not is_admin and str(order.user_id) != req_uid:
+        is_admin = getattr(request.user, "is_admin_flag", False)
+        if not is_admin and str(order.user_id) != str(request.user.id):
             return Response({"success": False, "message": "Forbidden: Cannot cancel another user's order."}, status=status.HTTP_403_FORBIDDEN)
 
         if order.order_status in ("Shipped", "Out for Delivery", "Delivered", "Cancelled", "Return Requested", "Refunded"):
@@ -676,19 +774,15 @@ class OrderCancelView(APIView):
         }, status=status.HTTP_200_OK)
 
 class OrderReturnView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticatedCustom]
 
     def post(self, request, order_id):
         order = Order.objects.filter(id=order_id).select_related("address").first()
         if not order:
             return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        req_uid = str(request.user.id) if request.user else str((request.data or {}).get("userId", ""))
-        is_admin = getattr(request.user, "is_admin_flag", False) if request.user else False
-
-        if not request.user and not req_uid:
-            return Response({"success": False, "code": "TOKEN_MISSING", "message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
-        if not is_admin and str(order.user_id) != req_uid:
+        is_admin = getattr(request.user, "is_admin_flag", False)
+        if not is_admin and str(order.user_id) != str(request.user.id):
             return Response({"success": False, "message": "Forbidden: Cannot return another user's order."}, status=status.HTTP_403_FORBIDDEN)
 
         if order.order_status != "Delivered":

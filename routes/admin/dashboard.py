@@ -33,7 +33,7 @@ class AdminDashboardSummaryView(APIView):
                     SELECT 
                         (SELECT COUNT(*) FROM products) AS product_count,
                         (SELECT COUNT(*) FROM orders) AS order_count,
-                        (SELECT COALESCE(SUM(total_amount), 0) FROM orders WHERE LOWER(payment_status) = 'paid') AS total_revenue,
+                        (SELECT COALESCE(SUM(total_amount), 0) FROM orders WHERE LOWER(payment_status) IN ('paid', 'partially refunded') AND LOWER(COALESCE(order_status, '')) NOT IN ('cancelled', 'refunded')) AS gross_paid_revenue,
                         (SELECT COUNT(*) FROM variables) AS variable_count,
                         (SELECT COUNT(*) FROM profiles) AS user_count,
                         (SELECT COUNT(*) FROM product_inventory WHERE stock_quantity <= 5) AS low_stock_count;
@@ -45,6 +45,19 @@ class AdminDashboardSummaryView(APIView):
                 variable_count = int(row[3] or 0)
                 user_count = int(row[4] or 0)
                 low_stock_count = int(row[5] or 0)
+
+            # Subtract partial refunds on active partially-refunded orders so net revenue stays exact
+            partial_refunds = Order.objects.filter(
+                payment_status__iexact="Partially Refunded"
+            ).exclude(
+                order_status__iregex=r"^(cancelled|refunded)$"
+            ).values_list("refunds", flat=True)
+            for ref_list in partial_refunds:
+                if isinstance(ref_list, list):
+                    for r in ref_list:
+                        if isinstance(r, dict):
+                            total_revenue = max(0.0, total_revenue - float(r.get("amount", 0) or 0))
+            total_revenue = round(total_revenue, 2)
 
             # 3. Latest 6 orders with pre-fetched relations
             orders_data = []

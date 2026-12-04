@@ -36,26 +36,33 @@ def format_payment_method(method: str) -> str:
     if m == "cod": return "COD"
     return str(method)
 
+ORDER_STATUS_MAPPING = {
+    "pending": "Pending",
+    "placed": "Placed",
+    "packed": "Confirmed",
+    "processing": "Confirmed",
+    "confirmed": "Confirmed",
+    "shipped": "Shipped",
+    "dispatched": "Shipped",
+    "out for delivery": "Out for Delivery",
+    "out_for_delivery": "Out for Delivery",
+    "delivered": "Delivered",
+    "cancelled": "Cancelled",
+    "return requested": "Return Requested",
+    "return_requested": "Return Requested",
+    "returned": "Return Requested",
+    "refunded": "Refunded",
+}
+
+def is_valid_order_status(status_str: str) -> bool:
+    if not status_str:
+        return False
+    return str(status_str).strip().lower() in ORDER_STATUS_MAPPING
+
 def normalize_order_status(status_str: str) -> str:
     if not status_str: return "Pending"
     s = str(status_str).strip().lower()
-    mapping = {
-        "pending": "Pending",
-        "placed": "Placed",
-        "packed": "Confirmed",
-        "processing": "Confirmed",
-        "confirmed": "Confirmed",
-        "shipped": "Shipped",
-        "out for delivery": "Out for Delivery",
-        "out_for_delivery": "Out for Delivery",
-        "delivered": "Delivered",
-        "cancelled": "Cancelled",
-        "return requested": "Return Requested",
-        "return_requested": "Return Requested",
-        "returned": "Return Requested",
-        "refunded": "Refunded",
-    }
-    return mapping.get(s, "Pending")
+    return ORDER_STATUS_MAPPING.get(s, "Pending")
 
 def can_transition(from_status: str, to_status: str) -> bool:
     norm_from = normalize_order_status(from_status)
@@ -64,11 +71,12 @@ def can_transition(from_status: str, to_status: str) -> bool:
         return True
     return norm_to in TRANSITIONS.get(norm_from, [])
 
-def build_timeline_entry(status_val: str, message: str, actor: str = "system"):
+def build_timeline_entry(status_val: str, message: str, actor: str = "system", is_internal: bool = False):
     return {
         "status": status_val,
         "message": message,
         "actor": actor,
+        "isInternal": bool(is_internal),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -160,7 +168,7 @@ def restock_order(order, actor: str = "system") -> bool:
     shipment["is_restocked"] = True
     order.shipment = shipment
     timeline = list(order.timeline or [])
-    timeline.append(build_timeline_entry("Restocked", f"Stock restored to inventory ({actor})", actor=actor))
+    timeline.append(build_timeline_entry("Restocked", f"Stock restored to inventory ({actor})", actor=actor, is_internal=True))
     order.timeline = timeline
     order.save(update_fields=["shipment", "timeline"])
     return True
