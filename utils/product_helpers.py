@@ -5,7 +5,7 @@ import io
 import re
 from db.models import (
     Product, ProductVariant, VariantSize, VariantImage,
-    ProductDescription, ProductInventory, ProductPolicy,
+    ProductDescription, ProductInventory,
     ProductShipping, ProductFilter
 )
 
@@ -255,7 +255,6 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
 
     desc_meta = metadata.get("description") if metadata else None
     inv_meta = metadata.get("inventory") if metadata else None
-    pol_meta = metadata.get("policies") if metadata else None
     ship_meta = metadata.get("shipping") if metadata else None
     tax_meta = metadata.get("tax") if metadata else None
     seo_meta = metadata.get("seo") if metadata else None
@@ -397,29 +396,16 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
         return {k: _sanitize_size_pricing_map(v) for k, v in vsp_map.items()}
 
     is_free_delivery_flag = False
-    if ship_meta and ship_meta.get("isFreeDelivery") is True:
-        is_free_delivery_flag = True
-    if isinstance(parsed_spec_data, list):
-        for item in parsed_spec_data:
-            if isinstance(item, dict) and item.get("key") == "_is_free_delivery":
-                if str(item.get("value")).lower() in ("true", "1", "yes"):
-                    is_free_delivery_flag = True
-    if ship_meta is not None:
-        ship_meta = dict(ship_meta)
-        ship_meta["isFreeDelivery"] = is_free_delivery_flag
-
     cat_info = resolve_category_info(row)
 
-    # Format package weight nicely: e.g. 0.35 kg -> "350g", 1.2 kg -> "1.2 kg"
+    # Format net weight cleanly in gms
     package_weight_str = None
     if ship_meta and ship_meta.get("weight"):
         try:
             w_val = float(ship_meta["weight"])
             if w_val > 0:
-                if w_val < 1.0:
-                    package_weight_str = f"{int(round(w_val * 1000))}g"
-                else:
-                    package_weight_str = f"{w_val:g} kg"
+                gms = int(round(w_val * 1000)) if w_val < 20.0 else int(round(w_val))
+                package_weight_str = f"{gms} gms"
         except Exception:
             package_weight_str = None
 
@@ -511,13 +497,6 @@ def to_api_product(row, variants=None, metadata=None, include_cost_price=False):
         desc_copy["shortDescription"] = desc_meta.get("short_description")
         desc_copy["fullDescription"] = desc_meta.get("full_description")
         res["descriptionDetails"] = desc_copy
-
-    if pol_meta:
-        pol_copy = dict(pol_meta)
-        badges_list = to_list(pol_copy.get("service_badges") or pol_copy.get("serviceBadges"))
-        pol_copy["service_badges"] = badges_list
-        pol_copy["serviceBadges"] = badges_list
-        res["policies"] = pol_copy
 
     if ship_meta:
         res["shipping"] = ship_meta
@@ -616,7 +595,6 @@ def fetch_variants_by_product_ids(product_ids):
 def fetch_product_metadata_map(product_ids):
     descriptions = {d.product_id: d for d in ProductDescription.objects.filter(product_id__in=product_ids)}
     inventories = {i.product_id: i for i in ProductInventory.objects.filter(product_id__in=product_ids)}
-    policies = {p.product_id: p for p in ProductPolicy.objects.filter(product_id__in=product_ids)}
     from utils.delivery_engine import ensure_delivery_schema
     ensure_delivery_schema()
     shipping = {s.product_id: s for s in ProductShipping.objects.filter(product_id__in=product_ids)}
@@ -649,38 +627,10 @@ def fetch_product_metadata_map(product_ids):
                 "stock_status": i.stock_status,
                 "stockStatus": i.stock_status,
             }
-        p = policies.get(pid)
-        if p:
-            badges_list = to_list(p.service_badges)
-            meta["policies"] = {
-                "return_policy": p.return_policy,
-                "returnPolicy": p.return_policy,
-                "warranty_period": p.warranty_period,
-                "warrantyPeriod": p.warranty_period,
-                "service_badges": badges_list,
-                "serviceBadges": badges_list,
-            }
         s = shipping.get(pid)
         if s:
-            sc = s.shipping_class or "Standard"
-            is_free_ship = sc.strip().lower() == "free shipping"
             meta["shipping"] = {
                 "weight": float(s.weight) if s.weight else None,
-                "length": float(s.length) if s.length else None,
-                "width": float(s.width) if s.width else None,
-                "height": float(s.height) if s.height else None,
-                "shipping_class": sc,
-                "shippingClass": sc,
-                "package_type": s.package_type,
-                "packageType": s.package_type,
-                "fragile": s.fragile,
-                "dispatch_days": int(getattr(s, "dispatch_days", 0) or 0),
-                "dispatchDays": int(getattr(s, "dispatch_days", 0) or 0),
-                "cod_eligible": bool(getattr(s, "cod_eligible", True) is not False),
-                "codEligible": bool(getattr(s, "cod_eligible", True) is not False),
-                "delivery_note": getattr(s, "delivery_note", None),
-                "deliveryNote": getattr(s, "delivery_note", None),
-                "isFreeDelivery": is_free_ship,
             }
         f = filters.get(pid)
         if f:
@@ -772,38 +722,14 @@ def fetch_listing_variants_by_product_ids(product_ids):
 def fetch_delivery_flags_by_product_ids(product_ids):
     """
     Lightweight batch helper for product cards & cart items: returns
-    {product_id: {"shippingClass": str, "isFreeDelivery": bool}}.
+    {product_id: {"shippingClass": "Standard", "isFreeDelivery": False}}.
     """
     if not product_ids:
         return {}
-    ship_rows = {
-        s["product_id"]: (s.get("shipping_class") or "Standard")
-        for s in ProductShipping.objects.filter(product_id__in=product_ids).values("product_id", "shipping_class")
+    return {
+        pid: {"shippingClass": "Standard", "isFreeDelivery": False}
+        for pid in product_ids
     }
-    free_spec_map = {}
-    for d in ProductDescription.objects.filter(product_id__in=product_ids).values("product_id", "specifications"):
-        raw_specs = d.get("specifications")
-        specs = raw_specs
-        if isinstance(raw_specs, str):
-            try:
-                specs = json.loads(raw_specs)
-            except Exception:
-                specs = None
-        if isinstance(specs, list):
-            for item in specs:
-                if isinstance(item, dict) and item.get("key") == "_is_free_delivery":
-                    if str(item.get("value")).lower() in ("true", "1", "yes"):
-                        free_spec_map[d["product_id"]] = True
-                    break
-    res = {}
-    for pid in product_ids:
-        sc = ship_rows.get(pid) or "Standard"
-        is_free = bool(free_spec_map.get(pid)) or sc.strip().lower() == "free shipping"
-        res[pid] = {
-            "shippingClass": sc,
-            "isFreeDelivery": is_free,
-        }
-    return res
 
 
 def to_listing_api_product(

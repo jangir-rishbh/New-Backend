@@ -6,6 +6,7 @@ from .views import (
     AdminOrderPaymentStatusView,
     AdminOrderNotesView,
     AdminOrderShipmentView,
+    AdminOrderFetchWaybillView,
     AdminOrderCodView,
     AdminOrderRefundView,
 )

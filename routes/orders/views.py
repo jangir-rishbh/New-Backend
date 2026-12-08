@@ -308,7 +308,7 @@ class OrderCreateView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            server_shipping = float(delivery_eval.get("shippingFee") or 0.0)
+            server_shipping = 0.0
             cod_fee = float(delivery_eval.get("codFee") or 0.0) if str(payment_method).strip().lower() == "cod" else 0.0
             authoritative_total = round(computed_subtotal + server_shipping + cod_fee, 2)
 
@@ -327,15 +327,19 @@ class OrderCreateView(APIView):
                 build_timeline_entry("Placed", f"Order placed via {payment_method}", actor="customer")
             ]
             initial_shipment = {
-                "zoneId": delivery_eval.get("zoneId"),
-                "zoneName": delivery_eval.get("zoneName"),
-                "minDeliveryDays": delivery_eval.get("minDays"),
-                "maxDeliveryDays": delivery_eval.get("maxDays"),
+                "courier": delivery_eval.get("courier") or "Delhivery",
+                "statusCode": delivery_eval.get("statusCode") or "SERVICEABLE",
+                "dateSource": delivery_eval.get("dateSource") or "delhivery_tat",
+                "mot": delivery_eval.get("mot") or "S",
+                "tatDays": delivery_eval.get("tatDays"),
+                "deliveryDays": delivery_eval.get("deliveryDays"),
+                "expectedDispatchDate": delivery_eval.get("expectedDispatchDate"),
+                "expectedDispatchLabel": delivery_eval.get("expectedDispatchLabel"),
                 "estimatedDelivery": delivery_eval.get("estimatedDelivery"),
                 "estimatedDeliveryStart": delivery_eval.get("estimatedDeliveryStart"),
                 "estimatedDeliveryRange": delivery_eval.get("estimatedDeliveryRange"),
                 "serviceablePincode": pin_val or "",
-                "shippingFee": server_shipping,
+                "shippingFee": 0.0,
                 "codFee": cod_fee,
             }
 

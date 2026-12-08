@@ -32,7 +32,6 @@ from routes.products.models import (
     VariantImage,
     ProductDescription,
     ProductInventory,
-    ProductPolicy,
     ProductShipping,
     ProductFilter,
     Variable,
@@ -56,11 +55,8 @@ from routes.orders.models import (
     OrderItem,
 )
 
-# 7. Delivery & Shipping Zones
-from routes.delivery.models import (
-    ShippingSetting,
-    DeliveryZone,
-)
+# 7. Global Delivery & COD Settings
+from routes.delivery.models import ShippingSetting
 
 __all__ = [
     # Categories & Brands
@@ -83,7 +79,6 @@ __all__ = [
     # Product Meta
     "ProductDescription",
     "ProductInventory",
-    "ProductPolicy",
     "ProductShipping",
     "ProductFilter",
     # Variables
@@ -101,5 +96,4 @@ __all__ = [
     "OrderItem",
     # Delivery & Shipping
     "ShippingSetting",
-    "DeliveryZone",
 ]

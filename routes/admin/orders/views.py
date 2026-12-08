@@ -5,6 +5,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from middlewares.require_admin import IsAdminUserStrict
+from utils.delhivery_client import fetch_delhivery_waybill
 from db.models import (
     Order, OrderItem
 )
@@ -552,6 +553,65 @@ class AdminOrderShipmentView(APIView):
             "message": "Shipment updated successfully.",
             "data": to_admin_order_detail(order)
         }, status=status.HTTP_200_OK)
+
+
+class AdminOrderFetchWaybillView(APIView):
+    permission_classes = [IsAdminUserStrict]
+
+    def post(self, request, order_id):
+        order = Order.objects.filter(id=order_id).first()
+        if not order:
+            return Response({"success": False, "message": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        curr_norm = normalize_order_status(order.order_status)
+        if curr_norm in ("Cancelled", "Refunded", "Return Requested"):
+            return Response(
+                {"success": False, "message": f"Cannot generate waybill for a {curr_norm} order."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        body = request.data or {}
+        force = bool(body.get("force", False))
+        ship = order.shipment if isinstance(order.shipment, dict) else {}
+        existing_awb = str(ship.get("trackingNumber") or "").strip()
+        if existing_awb and not force:
+            return Response(
+                {
+                    "success": True,
+                    "message": "Order already has an AWB number.",
+                    "data": {
+                        "waybill": existing_awb,
+                        "carrier": str(ship.get("carrier") or "Delhivery"),
+                        "trackingUrl": str(
+                            ship.get("trackingUrl") or f"https://www.delhivery.com/track-v2/package/{existing_awb}"
+                        ),
+                        "alreadyExists": True,
+                    },
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        res = fetch_delhivery_waybill()
+        if not res.get("ok") or not res.get("waybill"):
+            return Response(
+                {"success": False, "message": res.get("message") or "Unable to fetch Delhivery waybill."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        awb = res["waybill"]
+        return Response(
+            {
+                "success": True,
+                "message": "Delhivery WayBill fetched successfully.",
+                "data": {
+                    "waybill": awb,
+                    "carrier": "Delhivery",
+                    "trackingUrl": res["trackingUrl"],
+                    "alreadyExists": False,
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
 
 class AdminOrderCodView(APIView):
     permission_classes = [IsAdminUserStrict]

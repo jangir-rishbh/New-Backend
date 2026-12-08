@@ -7,7 +7,7 @@ from utils.delivery_engine import evaluate_delivery, get_delivery_config
 
 
 class DeliveryCheckView(APIView):
-    """Public endpoint for PDP, Cart, Address Form & Checkout location serviceability and ETA."""
+    """Public endpoint for PDP, Cart, Address Form & Checkout Delhivery B2C pincode verification."""
     permission_classes = [AllowAny]
 
     def _run_check(self, params_or_body):
@@ -16,22 +16,20 @@ class DeliveryCheckView(APIView):
         state = str(params_or_body.get("state") or "").strip()
 
         clean_pin = re.sub(r"\D", "", pincode)
-        if pincode and len(clean_pin) != 6:
+        if not re.match(r"^[1-9][0-9]{5}$", clean_pin):
             return Response(
                 {
                     "success": False,
                     "message": "Please enter a valid 6-digit Indian pincode.",
                     "data": {
                         "serviceable": False,
+                        "codAvailable": False,
+                        "codFee": 0.0,
+                        "shippingFee": 0.0,
+                        "isFreeDelivery": True,
                         "message": "Please enter a valid 6-digit Indian pincode.",
                     },
                 },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if not clean_pin and not city and not state:
-            return Response(
-                {"success": False, "message": "Provide a pincode or city/state to check delivery."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -70,32 +68,33 @@ class DeliveryCheckView(APIView):
 
 
 class PublicDeliveryConfigView(APIView):
-    """Returns global non-sensitive shipping policy defaults (mode, cutoff, free delivery threshold, COD rules)."""
+    """Returns global non-sensitive delivery defaults (always free shipping, ETA schedule, COD fee)."""
     permission_classes = [AllowAny]
 
     def get(self, request):
         cfg = get_delivery_config()
         s = cfg["settings"]
+        dlv = cfg.get("delhivery") or {}
         return Response(
             {
                 "success": True,
                 "data": {
-                    "serviceabilityMode": s["serviceabilityMode"],
+                    "courier": "Delhivery",
+                    "delhiveryEnvironment": dlv.get("environment", "production"),
                     "warehouseCity": s["warehouseCity"],
                     "warehouseState": s["warehouseState"],
-                    "defaultMinDays": s["defaultMinDays"],
-                    "defaultMaxDays": s["defaultMaxDays"],
-                    "dispatchCutoffHour": s["dispatchCutoffHour"],
+                    "warehousePincode": s["warehousePincode"],
+                    "deliveryDateMode": s["deliveryDateMode"],
+                    "delhiveryMot": s["delhiveryMot"],
+                    "dispatchHandlingDays": s["dispatchHandlingDays"],
+                    "deliveryDays": s["deliveryDays"],
                     "skipSundays": s["skipSundays"],
-                    "baseShippingFee": s["baseShippingFee"],
-                    "freeDeliveryMinOrder": s["freeDeliveryMinOrder"],
-                    "freeDeliveryMinQty": s["freeDeliveryMinQty"],
-                    "codEnabled": s["codEnabled"],
-                    "codMaxAmount": s["codMaxAmount"],
+                    "baseShippingFee": 0.0,
+                    "freeDeliveryMinOrder": 0.0,
+                    "freeDeliveryMinQty": 0,
+                    "codEnabled": True,
                     "codFee": s["codFee"],
-                    "respectProductFreeShipping": s["respectProductFreeShipping"],
                     "unserviceableMessage": s["unserviceableMessage"],
-                    "activeZonesCount": len([z for z in cfg["zones"] if z.get("isActive", True) and z.get("isServiceable", True)]),
                 },
             },
             status=status.HTTP_200_OK,

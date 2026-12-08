@@ -223,7 +223,6 @@ def main():
         ("variant_value_pivot", "composite_pivot"),
         ("product_descriptions", "product_id"),
         ("product_inventory", "product_id"),
-        ("product_policies", "product_id"),
         ("product_shipping", "product_id"),
         ("product_tax", "product_id"),
         ("product_filters", "product_id"),

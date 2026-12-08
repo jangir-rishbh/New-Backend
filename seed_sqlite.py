@@ -120,17 +120,6 @@ def seed_sqlite():
             VALUES (?, ?, ?, ?, ?, ?, ?);
         """, inventory)
 
-        # Product Policies
-        policies = [
-            (1, 1, "7 Days Return & Exchange", "No Warranty", json.dumps(["Cash on Delivery", "100% Original", "Free Delivery"])),
-            (2, 2, "7 Days Return & Exchange", "1 Year Brand Warranty", json.dumps(["Cash on Delivery", "Express Delivery"])),
-            (3, 3, "7 Days Return & Exchange", "No Warranty", json.dumps(["100% Original", "Free Delivery"])),
-        ]
-        cursor.executemany("""
-            INSERT OR IGNORE INTO product_policies (id, product_id, return_policy, warranty_period, service_badges)
-            VALUES (?, ?, ?, ?, ?);
-        """, policies)
-
         # Product Variants (Product 1)
         cursor.execute("INSERT OR IGNORE INTO product_variants (id, product_id, price, mrp, stock, sort_order) VALUES (1, 1, 899.00, 1499.00, 25, 1);")
         cursor.execute("INSERT OR IGNORE INTO product_variants (id, product_id, price, mrp, stock, sort_order) VALUES (2, 1, 899.00, 1499.00, 20, 2);")

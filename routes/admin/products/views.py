@@ -9,7 +9,7 @@ from rest_framework import status
 from middlewares.require_admin import IsAdminUserStrict
 from db.models import (
     Category, Product, ProductVariant, VariantSize, VariantImage,
-    ProductDescription, ProductInventory, ProductPolicy,
+    ProductDescription, ProductInventory,
     ProductShipping, ProductFilter,
     Variable, VariableValue, OrderItem, Cart
 )
@@ -333,53 +333,12 @@ def save_product_metadata(product, body):
             inv.stock_status = "in_stock" if inv.stock_quantity > 0 else "out_of_stock"
         inv.save()
 
-    # 3. ProductPolicy
-    pol_in = body.get("policies") or body.get("details", {}).get("policies") or {}
-    ret_pol = body.get("returnPolicy") or pol_in.get("returnPolicy") or pol_in.get("return_policy")
-    war_per = body.get("warrantyPeriod") or pol_in.get("warrantyPeriod") or pol_in.get("warranty_period")
-    badges = body.get("serviceBadges") or pol_in.get("serviceBadges") or pol_in.get("service_badges")
-
-    cleaned_badges = to_list(badges) if badges is not None else []
-    if ret_pol or war_per or len(cleaned_badges) > 0:
-        pol, _ = ProductPolicy.objects.get_or_create(product=product)
-        if ret_pol is not None:
-            pol.return_policy = str(ret_pol).strip() or "7 Days Return & Exchange"
-        if war_per is not None:
-            pol.warranty_period = str(war_per).strip() or "No Warranty"
-        if badges is not None:
-            pol.service_badges = cleaned_badges
-        pol.save()
-
-    # 4. ProductShipping
+    # 3. ProductShipping (Net Weight in gms)
     ship_in = body.get("shipping") or {}
-    if ship_in:
-        from utils.delivery_engine import ensure_delivery_schema
-        ensure_delivery_schema()
+    if ship_in and ("weight" in ship_in or "netWeightGms" in ship_in):
         s, _ = ProductShipping.objects.get_or_create(product=product)
-        if "weight" in ship_in:
-            s.weight = parse_decimal(ship_in["weight"])
-        if "length" in ship_in:
-            s.length = parse_decimal(ship_in["length"])
-        if "width" in ship_in:
-            s.width = parse_decimal(ship_in["width"])
-        if "height" in ship_in:
-            s.height = parse_decimal(ship_in["height"])
-        if "shippingClass" in ship_in or "shipping_class" in ship_in:
-            s.shipping_class = str(ship_in.get("shippingClass") or ship_in.get("shipping_class") or "standard").strip()
-        if "packageType" in ship_in or "package_type" in ship_in:
-            s.package_type = str(ship_in.get("packageType") or ship_in.get("package_type") or "box").strip()
-        if "fragile" in ship_in:
-            s.fragile = bool(ship_in["fragile"])
-        if "dispatchDays" in ship_in or "dispatch_days" in ship_in:
-            try:
-                s.dispatch_days = max(0, int(ship_in.get("dispatchDays") if "dispatchDays" in ship_in else ship_in.get("dispatch_days") or 0))
-            except (TypeError, ValueError):
-                s.dispatch_days = 0
-        if "codEligible" in ship_in or "cod_eligible" in ship_in:
-            raw_cod = ship_in.get("codEligible") if "codEligible" in ship_in else ship_in.get("cod_eligible")
-            s.cod_eligible = bool(raw_cod)
-        if "deliveryNote" in ship_in or "delivery_note" in ship_in:
-            s.delivery_note = str(ship_in.get("deliveryNote") if "deliveryNote" in ship_in else ship_in.get("delivery_note") or "").strip() or None
+        raw_w = ship_in.get("weight") if "weight" in ship_in else ship_in.get("netWeightGms")
+        s.weight = parse_decimal(raw_w)
         s.save()
 
     # 7. ProductFilter

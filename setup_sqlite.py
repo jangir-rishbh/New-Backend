@@ -157,27 +157,11 @@ CREATE TABLE IF NOT EXISTS product_inventory (
     updated_at TIMESTAMP
 );
 
--- 15. Product Policies
-CREATE TABLE IF NOT EXISTS product_policies (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    product_id INTEGER NOT NULL UNIQUE REFERENCES products(id) ON DELETE CASCADE,
-    return_policy TEXT DEFAULT '7 Days Return & Exchange',
-    warranty_period TEXT DEFAULT 'No Warranty',
-    service_badges TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- 16. Product Shipping
+-- 15. Product Shipping (Net Weight in gms)
 CREATE TABLE IF NOT EXISTS product_shipping (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     product_id INTEGER NOT NULL UNIQUE REFERENCES products(id) ON DELETE CASCADE,
     weight NUMERIC,
-    length NUMERIC,
-    width NUMERIC,
-    height NUMERIC,
-    shipping_class TEXT DEFAULT 'standard',
-    package_type TEXT DEFAULT 'box',
-    fragile BOOLEAN DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 

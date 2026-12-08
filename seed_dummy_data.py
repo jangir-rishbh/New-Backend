@@ -23,7 +23,7 @@ def reset_and_seed_dummy_data():
     tables = [
         "refresh_tokens", "wishlist", "cart", "order_items", "orders",
         "addresses", "product_filters", "product_seo", "product_tax",
-        "product_shipping", "product_policies", "product_inventory",
+        "product_shipping", "product_inventory",
         "product_descriptions", "variant_value_pivot", "variant_images",
         "variant_sizes", "product_variants", "products", "variable_values",
         "variables", "brands", "categories", "user_details", "admin_users", "profiles"
@@ -778,7 +778,6 @@ def reset_and_seed_dummy_data():
         products_rows = []
         descriptions_rows = []
         inventory_rows = []
-        policies_rows = []
         shipping_rows = []
         tax_rows = []
         filters_rows = []
@@ -815,15 +814,9 @@ def reset_and_seed_dummy_data():
                 pid, pid, f"MB-SKU-{pid:03d}", 1, 80, 10, "in_stock"
             ))
 
-            # 4. Policies
-            policies_rows.append((
-                pid, pid, "7 Days Return & Exchange", "6 Months Brand Warranty",
-                json.dumps(["Cash on Delivery", "Free Delivery", "100% Authentic Quality"])
-            ))
-
-            # 5. Shipping
+            # 4. Shipping (Net Weight in gms)
             shipping_rows.append((
-                pid, pid, 0.50, 30, 20, 5, "standard", "box", 0
+                pid, pid, 500
             ))
 
             # 6. Tax
@@ -879,13 +872,8 @@ def reset_and_seed_dummy_data():
         """, inventory_rows)
 
         cursor.executemany("""
-            INSERT INTO product_policies (id, product_id, return_policy, warranty_period, service_badges)
-            VALUES (?, ?, ?, ?, ?);
-        """, policies_rows)
-
-        cursor.executemany("""
-            INSERT INTO product_shipping (id, product_id, weight, length, width, height, shipping_class, package_type, fragile)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            INSERT INTO product_shipping (id, product_id, weight)
+            VALUES (?, ?, ?);
         """, shipping_rows)
 
         cursor.executemany("""

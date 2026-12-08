@@ -121,37 +121,12 @@ class ProductInventory(models.Model):
         managed = False
 
 
-class ProductPolicy(models.Model):
-    id = models.BigAutoField(primary_key=True)
-    product = models.OneToOneField(
-        Product, on_delete=models.CASCADE, db_column='product_id', related_name='policy'
-    )
-    return_policy = models.TextField(default='7 Days Return & Exchange')
-    warranty_period = models.TextField(default='No Warranty')
-    service_badges = ArrayField(models.TextField(), default=list, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        app_label = 'db'
-        db_table = 'product_policies'
-        managed = False
-
-
 class ProductShipping(models.Model):
     id = models.BigAutoField(primary_key=True)
     product = models.OneToOneField(
         Product, on_delete=models.CASCADE, db_column='product_id', related_name='shipping'
     )
     weight = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
-    length = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
-    width = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
-    height = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
-    shipping_class = models.TextField(default='standard')
-    package_type = models.TextField(default='box')
-    fragile = models.BooleanField(default=False)
-    dispatch_days = models.IntegerField(default=0)
-    cod_eligible = models.BooleanField(default=True)
-    delivery_note = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

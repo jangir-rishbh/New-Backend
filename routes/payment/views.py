@@ -32,12 +32,12 @@ class RazorpayCreateOrderView(APIView):
             pincode = str(body.get("pincode") or "").strip()
             city = str(body.get("city") or "").strip()
             state = str(body.get("state") or "").strip()
-            if address_id and (not pincode and not city):
+            if address_id and not pincode:
                 addr = Address.objects.filter(id=address_id, user_id=request.user.id).first()
                 if addr:
                     pincode = addr.pincode or ""
-                    city = addr.city or ""
-                    state = addr.state or ""
+                    city = city or addr.city or ""
+                    state = state or addr.state or ""
             if address_id or pincode or city or state:
                 deliv_check = evaluate_delivery(
                     pincode=pincode,
